@@ -17,6 +17,12 @@ namespace LocalRemoteDesktop
     /// </summary>
     public class ServerRunner : IDisposable
     {
+        /// <summary>
+        /// 下一帧的最短间隔。0 表示编码完立即取下一帧；静止桌面由 DXGI 的等待阻塞，
+        /// 不会空转。满屏动画时由 vsync 自然限速。
+        /// </summary>
+        private const int NextFrameDelayMilliseconds = 0;
+
         private RemoteServer _server;
         private ScreenCapture _capture;
         private Timer _sendTimer;
@@ -55,6 +61,15 @@ namespace LocalRemoteDesktop
             _capture?.SetMonitor(monitorIndex);
             _screenInfoSent = false;
         }
+
+        /// <summary>运行时修改 JPEG 质量（10-100），下一帧生效。</summary>
+        public void SetJpegQuality(int quality)
+        {
+            _capture?.SetJpegQuality(quality);
+        }
+
+        /// <summary>当前 JPEG 质量。</summary>
+        public int JpegQuality => _capture?.JpegQuality ?? ScreenCapture.DefaultJpegQuality;
 
         /// <summary>
         /// 新会话已建立：建立本会话的输入记账表，并要求下一次捕获立即产出完整首帧。
@@ -106,10 +121,12 @@ namespace LocalRemoteDesktop
                         _server.Send(new ProtocolFrame(FrameType.ScreenInfo, info));
                     }
 
-                    // 发送全帧 JPEG
+                    // 发送画面。每个 Tile 自带坐标，控制端按坐标贴到画布上；
+                    // 静止界面通常只有光标附近一小块，体积和编码耗时都随之下降。
                     foreach (var tile in tiles)
                     {
-                        _server.Send(new ProtocolFrame(FrameType.TileImage, tile.JpegData));
+                        _server.Send(ProtocolFrame.CreateTile(
+                            tile.X, tile.Y, tile.Width, tile.Height, tile.JpegData));
                     }
 
                     // 帧结束标记
@@ -128,13 +145,15 @@ namespace LocalRemoteDesktop
             }
         }
 
-        /// <summary>线程安全地安排下一帧发送</summary>
+        /// <summary>
+        /// 安排下一帧。DXGI 本身按 vsync 交付帧，这里不再叠加固定延时：
+        /// 编码完成立即取下一帧，静止桌面会在 TryAcquireNextFrame 里等到新变化。
+        /// </summary>
         private void ScheduleNextFrame()
         {
             lock (_disposeLock)
             {
-                // 16ms ≈ 60fps；DXGI 实际帧率由 vsync 决定
-                _sendTimer?.Change(16, Timeout.Infinite);
+                _sendTimer?.Change(NextFrameDelayMilliseconds, Timeout.Infinite);
             }
         }
 

@@ -128,8 +128,24 @@ namespace LocalRemoteDesktop.Capture
         /// <summary>捕获下一帧</summary>
         public bool TryAcquireNextFrame(out byte[] pixels, out bool sizeChanged)
         {
+            return TryAcquireNextFrame(out pixels, out sizeChanged, out _);
+        }
+
+        /// <summary>
+        /// 捕获下一帧，同时返回本帧的脏矩形（多个区域按包围盒合并）。
+        ///
+        /// 桌面复制会在 frameInfo 里给出变化的矩形，静止界面通常只有一小块。
+        /// 只读回脏矩形而不是整屏，能同时省下 GPU→CPU 拷贝和 JPEG 编码量。
+        /// dirtyRect 为整屏表示「无法判断变化范围」，调用方按整帧处理。
+        /// </summary>
+        public bool TryAcquireNextFrame(
+            out byte[] pixels,
+            out bool sizeChanged,
+            out SharpDX.Mathematics.Interop.RawRectangle dirtyRect)
+        {
             pixels = null;
             sizeChanged = false;
+            dirtyRect = new SharpDX.Mathematics.Interop.RawRectangle();
 
             if (!Initialized || _disposed)
                 return false;
@@ -177,8 +193,14 @@ namespace LocalRemoteDesktop.Capture
                         sizeChanged = true;
                     }
 
-                    // GPU 端拷贝
-                    _context.CopyResource(texture, _stagingTex);
+                    var region = ComputeDirtyRegion(frameInfo, desc.Width, desc.Height);
+                    var isFullFrame = sizeChanged || IsEmpty(region);
+
+                    // GPU 端拷贝：尺寸变化时必须整屏，否则只拷贝脏区域
+                    if (isFullFrame)
+                        _context.CopyResource(texture, _stagingTex);
+                    else
+                        CopyRegion(texture, _stagingTex, region);
 
                     // Map 到 CPU
                     DataBox mapSource = default(DataBox);
@@ -209,6 +231,7 @@ namespace LocalRemoteDesktop.Capture
                             }
                         }
 
+                        dirtyRect = region;
                         return true;
                     }
                     finally
@@ -243,6 +266,110 @@ namespace LocalRemoteDesktop.Capture
             {
                 resource?.Dispose();
             }
+        }
+
+        /// <summary>
+        /// 合并本帧所有脏矩形为一个包围盒。
+        ///
+        /// SharpDX 4.2 的 OutputDuplicateFrameInformation 只给出元数据缓冲区大小，
+        /// 矩形本身要调用 GetFrameDirtyRects / GetFrameMoveRects 另行取回。
+        /// 返回空矩形表示无法判断（调用方按整屏处理）。
+        /// </summary>
+        private SharpDX.Mathematics.Interop.RawRectangle ComputeDirtyRegion(
+            OutputDuplicateFrameInformation frameInfo,
+            int width,
+            int height)
+        {
+            if (frameInfo.TotalMetadataBufferSize <= 0)
+                return new SharpDX.Mathematics.Interop.RawRectangle();
+
+            int left = int.MaxValue, top = int.MaxValue;
+            int right = int.MinValue, bottom = int.MinValue;
+
+            try
+            {
+                int moveRectSize = 0;
+                _duplication.GetFrameMoveRects(0, null, out moveRectSize);
+                if (moveRectSize > 0)
+                {
+                    var moveRects = new OutputDuplicateMoveRectangle[moveRectSize];
+                    int required;
+                    _duplication.GetFrameMoveRects(moveRectSize, moveRects, out required);
+                    foreach (var moveRect in moveRects)
+                    {
+                        // 目标位置是内容将被绘制到的位置，源位置不需要重绘。
+                        Accumulate(moveRect.DestinationRect, ref left, ref top, ref right, ref bottom);
+                    }
+                }
+
+                int dirtyRectSize = 0;
+                _duplication.GetFrameDirtyRects(0, null, out dirtyRectSize);
+                if (dirtyRectSize > 0)
+                {
+                    var dirtyRects = new SharpDX.Mathematics.Interop.RawRectangle[dirtyRectSize];
+                    int required;
+                    _duplication.GetFrameDirtyRects(dirtyRectSize, dirtyRects, out required);
+                    foreach (var dirtyRect in dirtyRects)
+                        Accumulate(dirtyRect, ref left, ref top, ref right, ref bottom);
+                }
+            }
+            catch (SharpDXException ex)
+            {
+                // 取元数据失败时退回整屏，宁可多编码也不能丢画面。
+                System.Diagnostics.Debug.WriteLine(
+                    $"[DXGICapture] Read dirty rects failed: {ex.Message}");
+                return new SharpDX.Mathematics.Interop.RawRectangle();
+            }
+
+            if (right <= left || bottom <= top)
+                return new SharpDX.Mathematics.Interop.RawRectangle();
+
+            left = Math.Max(0, left);
+            top = Math.Max(0, top);
+            right = Math.Min(width, right);
+            bottom = Math.Min(height, bottom);
+
+            if (right <= left || bottom <= top)
+                return new SharpDX.Mathematics.Interop.RawRectangle();
+
+            return new SharpDX.Mathematics.Interop.RawRectangle
+            {
+                Left = left,
+                Top = top,
+                Right = right,
+                Bottom = bottom
+            };
+        }
+
+        private static void Accumulate(
+            SharpDX.Mathematics.Interop.RawRectangle rect,
+            ref int left,
+            ref int top,
+            ref int right,
+            ref int bottom)
+        {
+            left = Math.Min(left, rect.Left);
+            top = Math.Min(top, rect.Top);
+            right = Math.Max(right, rect.Right);
+            bottom = Math.Max(bottom, rect.Bottom);
+        }
+
+        /// <summary>RawRectangle 没有 IsEmpty，用宽高判断。</summary>
+        private static bool IsEmpty(SharpDX.Mathematics.Interop.RawRectangle rect)
+            => rect.Right <= rect.Left || rect.Bottom <= rect.Top;
+
+        /// <summary>只把脏区域从桌面纹理拷到 staging 纹理，其余像素保持上一次的内容。</summary>
+        private void CopyRegion(Texture2D source, Texture2D destination, SharpDX.Mathematics.Interop.RawRectangle region)
+        {
+            _context.CopySubresourceRegion(
+                source,
+                0,
+                new ResourceRegion(region.Left, region.Top, 0, region.Right, region.Bottom, 1),
+                destination,
+                0,
+                region.Left,
+                region.Top,
+                0);
         }
 
         /// <summary>释放当前帧</summary>

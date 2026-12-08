@@ -25,8 +25,12 @@ namespace LocalRemoteDesktop.Capture
     {
         public const int TileSize = 128; // 保持兼容性（不再实际使用）
 
+        public const int DefaultJpegQuality = 85;
+        private const int MinJpegQuality = 10;
+        private const int MaxJpegQuality = 100;
+
         private int _monitorIndex;
-        private readonly int _jpegQuality;
+        private int _jpegQuality;
         private MemoryStream _reusableStream;
         private readonly object _captureLock = new object();
         private bool _disposed;
@@ -70,17 +74,35 @@ namespace LocalRemoteDesktop.Capture
             public byte[] JpegData { get; set; }
         }
 
-        public ScreenCapture(int jpegQuality = 80, int monitorIndex = 0)
+        public ScreenCapture(int jpegQuality = DefaultJpegQuality, int monitorIndex = 0)
         {
             _monitorIndex = monitorIndex;
-            _jpegQuality = Math.Max(10, Math.Min(100, jpegQuality));
+            _jpegQuality = Math.Max(MinJpegQuality, Math.Min(MaxJpegQuality, jpegQuality));
 
             // 缓存 JPEG 编码器
             _jpegEncoder = Array.Find(ImageCodecInfo.GetImageEncoders(),
                 e => e.FormatID == ImageFormat.Jpeg.Guid);
-            var qualityParam = new EncoderParameter(Encoder.Quality, (long)_jpegQuality);
             _encoderParams = new EncoderParameters(1);
-            _encoderParams.Param[0] = qualityParam;
+            _encoderParams.Param[0] = new EncoderParameter(Encoder.Quality, (long)_jpegQuality);
+        }
+
+        /// <summary>当前 JPEG 质量（10-100）</summary>
+        public int JpegQuality => _jpegQuality;
+
+        /// <summary>
+        /// 运行时修改 JPEG 质量。编码器参数是复用的，改完立即对下一帧生效。
+        /// </summary>
+        public void SetJpegQuality(int quality)
+        {
+            var clamped = Math.Max(MinJpegQuality, Math.Min(MaxJpegQuality, quality));
+            lock (_captureLock)
+            {
+                if (_jpegQuality == clamped)
+                    return;
+
+                _jpegQuality = clamped;
+                _encoderParams.Param[0] = new EncoderParameter(Encoder.Quality, (long)_jpegQuality);
+            }
         }
 
         /// <summary>切换到指定显示器</summary>
@@ -135,8 +157,9 @@ namespace LocalRemoteDesktop.Capture
                     _nextDxgiRetryUtc = DateTime.MinValue;
                 }
 
-                // 2. 捕获帧
-                if (!_dxgiCapture.TryAcquireNextFrame(out byte[] pixels, out bool sizeChanged))
+                // 2. 捕获帧。dirtyRect 是本帧的变化区域；空表示无法判断，按整屏处理。
+                if (!_dxgiCapture.TryAcquireNextFrame(
+                    out byte[] pixels, out bool sizeChanged, out SharpDX.Mathematics.Interop.RawRectangle dirtyRect))
                 {
                     return result; // 无新帧，等待下一个 vsync
                 }
@@ -150,35 +173,41 @@ namespace LocalRemoteDesktop.Capture
                         return result;
 
                     // 3. 分辨率变化或首次：发送全帧 ScreenInfo
+                    var isFullFrame = _firstFrame || sizeChanged ||
+                        dirtyRect.Right <= dirtyRect.Left || dirtyRect.Bottom <= dirtyRect.Top;
+
                     if (sizeChanged || _firstFrame)
                     {
                         SizeChanged = true;
                         _previousFrame = null;
                     }
 
-                    // 4. 简化策略：对于首次或大变化，编码并返回全帧
-                    //    对于后续帧，检测是否有任何变化
-                    bool hasChanges = _firstFrame || sizeChanged;
-
-                    if (!hasChanges && _previousFrame != null)
-                    {
-                        // 快速像素级变化检测（隔行采样）
-                        hasChanges = DetectChanges(pixels, _previousFrame, width, height);
-                    }
+                    // 4. 整帧模式仍做像素比较，避免「有帧但内容没变」的无效编码；
+                    //    脏矩形模式直接信 DXGI 的判定，省掉整屏抽样比较。
+                    bool hasChanges = isFullFrame
+                        ? DetectChangesOrFirst(pixels, width, height)
+                        : true;
 
                     if (hasChanges)
                     {
-                        // 编码为 JPEG
-                        byte[] jpeg = EncodeJpeg(pixels, width, height);
+                        var region = isFullFrame
+                            ? new SharpDX.Mathematics.Interop.RawRectangle { Left = 0, Top = 0, Right = width, Bottom = height }
+                            : dirtyRect;
+
+                        byte[] jpeg = EncodeJpeg(pixels, width, height, region);
                         result.Add(new TileInfo
                         {
-                            X = 0, Y = 0,
-                            Width = width, Height = height,
+                            X = region.Left,
+                            Y = region.Top,
+                            Width = region.Right - region.Left,
+                            Height = region.Bottom - region.Top,
                             JpegData = jpeg
                         });
 
-                        // 缓存当前帧用于下次变化检测
-                        _previousFrame = pixels;
+                        // 只在整帧时更新比较基准：脏矩形模式下未变化区域的像素可能是旧的。
+                        if (isFullFrame)
+                            _previousFrame = pixels;
+
                         _firstFrame = false;
                     }
                 }
@@ -189,6 +218,15 @@ namespace LocalRemoteDesktop.Capture
             }
 
             return result;
+        }
+
+        /// <summary>首帧或尺寸变化一律编码；否则按采样比较判断是否真的有变化。</summary>
+        private bool DetectChangesOrFirst(byte[] pixels, int width, int height)
+        {
+            if (_firstFrame || _previousFrame == null)
+                return true;
+
+            return DetectChanges(pixels, _previousFrame, width, height);
         }
 
         /// <summary>像素级变化检测（隔行采样，50μs 级快速检测）</summary>
@@ -222,33 +260,36 @@ namespace LocalRemoteDesktop.Capture
             return false;
         }
 
-        /// <summary>将 BGRA32 像素数据编码为 JPEG</summary>
-        private byte[] EncodeJpeg(byte[] pixels, int width, int height)
+        /// <summary>
+        /// 将 BGRA32 像素数据中指定区域编码为 JPEG。
+        /// 只编码脏矩形时，JPEG 体积和编码耗时都随区域面积下降。
+        /// </summary>
+        private byte[] EncodeJpeg(byte[] pixels, int width, int height, SharpDX.Mathematics.Interop.RawRectangle region)
         {
-            // 用 System.Drawing 编码 JPEG（简单可靠）
-            using (var bmp = new Bitmap(width, height, System.Drawing.Imaging.PixelFormat.Format32bppArgb))
+            int regionWidth = Math.Min(region.Right - region.Left, width - region.Left);
+            int regionHeight = Math.Min(region.Bottom - region.Top, height - region.Top);
+            if (regionWidth <= 0 || regionHeight <= 0)
+                return Array.Empty<byte>();
+
+            using (var bmp = new Bitmap(regionWidth, regionHeight,
+                System.Drawing.Imaging.PixelFormat.Format32bppArgb))
             {
                 var bmpData = bmp.LockBits(
-                    new Rectangle(0, 0, width, height),
+                    new Rectangle(0, 0, regionWidth, regionHeight),
                     ImageLockMode.WriteOnly,
                     System.Drawing.Imaging.PixelFormat.Format32bppArgb);
 
                 try
                 {
-                    int stride = width * 4;
-                    int srcStride = width * 4;
+                    int sourceStride = width * 4;
+                    int regionStride = regionWidth * 4;
 
-                    if (bmpData.Stride == srcStride)
+                    // 按行从整屏缓冲区中截取区域，行首偏移到 region.Left。
+                    for (int y = 0; y < regionHeight; y++)
                     {
-                        Marshal.Copy(pixels, 0, bmpData.Scan0, pixels.Length);
-                    }
-                    else
-                    {
-                        for (int y = 0; y < height; y++)
-                        {
-                            IntPtr dstRow = IntPtr.Add(bmpData.Scan0, y * bmpData.Stride);
-                            Marshal.Copy(pixels, y * srcStride, dstRow, srcStride);
-                        }
+                        int sourceOffset = (region.Top + y) * sourceStride + region.Left * 4;
+                        IntPtr destinationRow = IntPtr.Add(bmpData.Scan0, y * bmpData.Stride);
+                        Marshal.Copy(pixels, sourceOffset, destinationRow, regionStride);
                     }
                 }
                 finally

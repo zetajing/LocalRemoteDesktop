@@ -34,9 +34,10 @@ namespace LocalRemoteDesktop
         private long _roundTripMilliseconds;
         private long _lastHeartbeatSentAt; // 上次心跳发送时 Stopwatch ticks
 
-        // 解码：后台线程解码，只保留最新一帧待显示
+        // 解码：后台线程解码，只保留最新一块待显示区域
         private readonly object _pendingFrameLock = new object();
-        private byte[] _pendingJpeg;
+        private TileFrame _pendingFrame;
+        private System.Windows.Media.Imaging.WriteableBitmap _canvas;
         private int _isDecodingFrame;
         private volatile bool _hasReceivedFrame;
 
@@ -267,19 +268,35 @@ namespace LocalRemoteDesktop
         }
 
         /// <summary>
-        /// 画面帧：后台解码，界面线程只负责显示。解码期间到达的新帧覆盖旧帧，
-        /// 保证显示的一定是最新画面，同时不会在网络线程上解码 JPEG。
+        /// 画面区域：后台解码，界面线程只负责合成。解码期间到达的新区域覆盖旧的，
+        /// 保证显示的一定是最新内容，同时不会在网络线程上解码 JPEG。
         /// </summary>
         private void DisplayImage(ProtocolFrame frame)
         {
             if (_isClosing)
                 return;
 
+            int x, y, width, height;
+            byte[] jpeg;
+            try
+            {
+                (x, y, width, height, jpeg) = ProtocolFrame.ParseTile(frame.Payload);
+            }
+            catch (Exception ex)
+            {
+                // 负载长度不足 8 字节时 ParseTile 会越界，这里按坏帧丢弃。
+                System.Diagnostics.Debug.WriteLine($"[Client] Bad tile payload: {ex.Message}");
+                return;
+            }
+
+            if (width <= 0 || height <= 0 || jpeg.Length == 0)
+                return;
+
             lock (_pendingFrameLock)
-                _pendingJpeg = frame.Payload;
+                _pendingFrame = new TileFrame(x, y, jpeg);
 
             if (Interlocked.Exchange(ref _isDecodingFrame, 1) == 1)
-                return; // 已有解码线程在跑，它会把最新帧显示出来
+                return; // 已有解码线程在跑，它会把最新区域显示出来
 
             ThreadPool.QueueUserWorkItem(_ => DecodePendingFrames());
         }
@@ -290,32 +307,55 @@ namespace LocalRemoteDesktop
             {
                 while (!_isClosing)
                 {
-                    byte[] jpeg;
+                    TileFrame pending;
                     lock (_pendingFrameLock)
                     {
-                        jpeg = _pendingJpeg;
-                        _pendingJpeg = null;
+                        pending = _pendingFrame;
+                        _pendingFrame = null;
                     }
 
-                    if (jpeg == null)
+                    if (pending == null)
                         return;
 
-                    var bitmap = DecodeJpeg(jpeg);
+                    var bitmap = DecodeJpeg(pending.Jpeg);
                     if (bitmap != null)
-                        ShowDecodedFrame(bitmap);
+                        ShowDecodedFrame(new TileFrame(pending.X, pending.Y, bitmap));
                 }
             }
             finally
             {
                 Interlocked.Exchange(ref _isDecodingFrame, 0);
 
-                // 解码期间可能又有新帧进来：此时没有解码线程在跑，必须重新拉起。
+                // 解码期间可能又有新区域进来：此时没有解码线程在跑，必须重新拉起。
                 bool hasPending;
                 lock (_pendingFrameLock)
-                    hasPending = _pendingJpeg != null;
+                    hasPending = _pendingFrame != null;
                 if (hasPending && !_isClosing && Interlocked.Exchange(ref _isDecodingFrame, 1) == 0)
                     ThreadPool.QueueUserWorkItem(_ => DecodePendingFrames());
             }
+        }
+
+        /// <summary>待解码/待合成的画面区域。</summary>
+        private sealed class TileFrame
+        {
+            public TileFrame(int x, int y, byte[] jpeg)
+            {
+                X = x;
+                Y = y;
+                Jpeg = jpeg;
+            }
+
+            public TileFrame(int x, int y, System.Windows.Media.Imaging.BitmapSource bitmap)
+            {
+                X = x;
+                Y = y;
+                Bitmap = bitmap;
+            }
+
+            public int X { get; }
+            public int Y { get; }
+            public byte[] Jpeg { get; }
+            public System.Windows.Media.Imaging.BitmapSource Bitmap { get; }
         }
 
         private static System.Windows.Media.Imaging.BitmapSource DecodeJpeg(byte[] jpeg)
@@ -340,7 +380,11 @@ namespace LocalRemoteDesktop
             }
         }
 
-        private void ShowDecodedFrame(System.Windows.Media.Imaging.BitmapSource bitmap)
+        /// <summary>
+        /// 把解码后的区域贴到画布上。服务端只发变化区域，所以这里必须按坐标合成，
+        /// 不能整张替换。
+        /// </summary>
+        private void ShowDecodedFrame(TileFrame tile)
         {
             if (_isClosing || Dispatcher.HasShutdownStarted)
                 return;
@@ -352,9 +396,22 @@ namespace LocalRemoteDesktop
                     if (_isClosing)
                         return;
 
-                    RemoteImage.Source = bitmap;
-                    _remoteWidth = bitmap.PixelWidth;
-                    _remoteHeight = bitmap.PixelHeight;
+                    var bitmap = tile.Bitmap;
+                    var canvas = EnsureCanvas(bitmap.PixelWidth, bitmap.PixelHeight, tile.X, tile.Y);
+                    if (canvas == null)
+                        return;
+
+                    // WriteableBitmap.WritePixels 只接受数组，先把解码结果拷成 Bgr32 像素。
+                    var stride = bitmap.PixelWidth * 4;
+                    var pixels = new byte[stride * bitmap.PixelHeight];
+                    bitmap.CopyPixels(pixels, stride, 0);
+
+                    canvas.WritePixels(
+                        new Int32Rect(0, 0, bitmap.PixelWidth, bitmap.PixelHeight),
+                        pixels,
+                        stride,
+                        tile.X,
+                        tile.Y);
 
                     // FPS 只统计真正画到屏幕上的帧，协议控制帧不计入。
                     Interlocked.Increment(ref _displayedFrameCount);
@@ -370,6 +427,41 @@ namespace LocalRemoteDesktop
             {
                 System.Diagnostics.Debug.WriteLine($"[Client] Show frame failed: {ex.Message}");
             }
+        }
+
+        /// <summary>
+        /// 取得（必要时重建）与远程分辨率匹配的画布。
+        /// 分辨率变化或收到超出画布的区域时整块重建，避免越界写入。
+        /// </summary>
+        private System.Windows.Media.Imaging.WriteableBitmap EnsureCanvas(
+            int bitmapWidth,
+            int bitmapHeight,
+            int x,
+            int y)
+        {
+            var needWidth = Math.Max(_remoteWidth, x + bitmapWidth);
+            var needHeight = Math.Max(_remoteHeight, y + bitmapHeight);
+
+            if (_canvas != null &&
+                _canvas.PixelWidth == needWidth &&
+                _canvas.PixelHeight == needHeight)
+            {
+                return _canvas;
+            }
+
+            if (needWidth <= 0 || needHeight <= 0)
+                return null;
+
+            var canvas = new System.Windows.Media.Imaging.WriteableBitmap(
+                needWidth, needHeight, 96, 96,
+                System.Windows.Media.PixelFormats.Bgr32, null);
+            RemoteImage.Source = canvas;
+            _canvas = canvas;
+            _remoteWidth = needWidth;
+            _remoteHeight = needHeight;
+
+            // 新画布是空白的，下一块区域到达时再逐块填满。
+            return canvas;
         }
 
         private void OnDisconnected()

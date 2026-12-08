@@ -3,6 +3,7 @@ using System.Linq;
 using System.Net;
 using System.Net.Sockets;
 using System.Windows;
+using LocalRemoteDesktop.Capture;
 using LocalRemoteDesktop.Utils;
 
 namespace LocalRemoteDesktop
@@ -15,6 +16,7 @@ namespace LocalRemoteDesktop
         private ServerRunner _serverRunner;
         private System.Windows.Forms.NotifyIcon _trayIcon;
         private System.Windows.Forms.ContextMenuStrip _trayMenu;
+        private int _jpegQuality = ScreenCapture.DefaultJpegQuality;
 
         protected override void OnStartup(StartupEventArgs e)
         {
@@ -39,7 +41,7 @@ namespace LocalRemoteDesktop
 
             // 自动启动被控端（后台监听，局域网明文直连）
             _serverRunner = new ServerRunner();
-            _serverRunner.Start(DefaultPort);
+            _serverRunner.Start(DefaultPort, _jpegQuality);
 
             // 生成动态图标
             GenerateIcon();
@@ -76,6 +78,31 @@ namespace LocalRemoteDesktop
             _trayIcon.ContextMenuStrip = _trayMenu;
         }
 
+        /// <summary>画质档位。数值是 JPEG 质量，标签里注明相对 80 的体积变化。</summary>
+        private static readonly int[] JpegQualityPresets = { 60, 75, 85, 90, 95 };
+
+        private static string DescribeQuality(int quality)
+        {
+            switch (quality)
+            {
+                case 60: return "60 省带宽（约 80%）";
+                case 75: return "75 偏省（约 94%）";
+                case 85: return "85 推荐（默认）";
+                case 90: return "90 清晰（约 +20% 带宽）";
+                case 95: return "95 最高（约 +40% 带宽）";
+                default: return quality.ToString();
+            }
+        }
+
+        private void ApplyJpegQuality(int quality)
+        {
+            _jpegQuality = quality;
+            _serverRunner?.SetJpegQuality(quality);
+            _trayIcon?.ShowBalloonTip(2000, "LocalRemoteDesktop",
+                $"画质已切换为 {quality}，下一帧生效。",
+                System.Windows.Forms.ToolTipIcon.Info);
+        }
+
         private void BuildMenu()
         {
             _trayMenu.Items.Clear();
@@ -107,6 +134,27 @@ namespace LocalRemoteDesktop
                 ipItem.Enabled = false;
                 _trayMenu.Items.Add(ipItem);
             }
+
+            _trayMenu.Items.Add(new System.Windows.Forms.ToolStripSeparator());
+
+            var qualityMenu = new System.Windows.Forms.ToolStripMenuItem("🎨 画质");
+            foreach (var quality in JpegQualityPresets)
+            {
+                var level = quality;
+                var item = new System.Windows.Forms.ToolStripMenuItem(
+                    (level == _jpegQuality ? "✅ " : "    ") + DescribeQuality(level))
+                {
+                    Checked = level == _jpegQuality
+                };
+                item.Click += (s, ev) =>
+                {
+                    ApplyJpegQuality(level);
+                    BuildMenu();
+                    _trayIcon.ContextMenuStrip = _trayMenu;
+                };
+                qualityMenu.DropDownItems.Add(item);
+            }
+            _trayMenu.Items.Add(qualityMenu);
 
             _trayMenu.Items.Add(new System.Windows.Forms.ToolStripSeparator());
 
