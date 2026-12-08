@@ -90,13 +90,12 @@ namespace LocalRemoteDesktop.Input
 
         /// <summary>
         /// 移动鼠标到指定归一化坐标 (0.0-1.0)。
-        /// 用 PrimaryScreen.Bounds 还原像素坐标（与截图来源一致）。
+        /// 必须传入采集所用显示器的边界，否则非主屏会话会按主屏尺寸换算，光标落在错误的显示器上。
         /// </summary>
-        public static void MoveMouse(float normX, float normY)
+        public static void MoveMouse(float normX, float normY, System.Drawing.Rectangle screenBounds)
         {
-            var b = System.Windows.Forms.Screen.PrimaryScreen.Bounds;
-            int pixelX = b.X + (int)(normX * Math.Max(b.Width - 1, 1));
-            int pixelY = b.Y + (int)(normY * Math.Max(b.Height - 1, 1));
+            int pixelX = screenBounds.X + (int)(normX * Math.Max(screenBounds.Width - 1, 1));
+            int pixelY = screenBounds.Y + (int)(normY * Math.Max(screenBounds.Height - 1, 1));
             SetCursorPos(pixelX, pixelY);
         }
 

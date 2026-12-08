@@ -142,6 +142,20 @@ namespace LocalRemoteDesktop.Models
             return new ProtocolFrame(type, BitConverter.GetBytes(virtualKey));
         }
 
+        /// <summary>构造会话能力帧</summary>
+        public static ProtocolFrame CreateSessionInfo(SessionPermissions permissions)
+        {
+            return new ProtocolFrame(FrameType.SessionInfo, new[] { (byte)permissions });
+        }
+
+        /// <summary>解析会话能力帧；长度非法时返回 None，即按只读处理。</summary>
+        public static SessionPermissions ParseSessionInfo(byte[] payload)
+        {
+            if (payload == null || payload.Length < 1)
+                return SessionPermissions.None;
+            return (SessionPermissions)payload[0];
+        }
+
         /// <summary>构造 Tile 帧 — payload: [2byte X][2byte Y][2byte W][2byte H][JPEG]</summary>
         public static ProtocolFrame CreateTile(int x, int y, int w, int h, byte[] jpeg)
         {

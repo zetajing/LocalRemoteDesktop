@@ -14,7 +14,6 @@ namespace LocalRemoteDesktop
     {
         private RemoteClient _client;
         private bool _isConnected;
-        private volatile bool _isUpdatingImage;
         private bool _isFullscreen = true;
         private System.Windows.Forms.Screen _screen;
         private int _remoteWidth, _remoteHeight; // 远程桌面分辨率
@@ -24,17 +23,24 @@ namespace LocalRemoteDesktop
         private readonly bool _accessCodeEnabled;
         private string _accessCode;
         private volatile bool _isClosing;
+        private bool _hasWarnedReadOnly;
 
         // 帧率统计
-        private int _frameCount;
+        private long _displayedFrameCount;   // 只计真正显示出来的画面
         private long _bytesReceived;
-        private DateTime _statsResetTime = DateTime.UtcNow;
+        private long _statsWindowStartTicks; // Stopwatch ticks，避免 DateTime 时钟跳变
         private System.Windows.Threading.DispatcherTimer _statsTimer;
         private System.Windows.Threading.DispatcherTimer _hideStatsTimer;
         private System.Windows.Threading.DispatcherTimer _heartbeatTimer;
         private System.Diagnostics.Stopwatch _latencyWatch = new System.Diagnostics.Stopwatch();
-        private long _estimatedLatencyMs;
+        private long _roundTripMilliseconds;
         private long _lastHeartbeatSentAt; // 上次心跳发送时 Stopwatch ticks
+
+        // 解码：后台线程解码，只保留最新一帧待显示
+        private readonly object _pendingFrameLock = new object();
+        private byte[] _pendingJpeg;
+        private int _isDecodingFrame;
+        private volatile bool _hasReceivedFrame;
 
         public ClientWindow(string host, int port, string accessCode)
             : this(host, port, accessCode, true)
@@ -77,8 +83,9 @@ namespace LocalRemoteDesktop
                     ShowStatsBar();
             };
 
-            // 心跳定时器：每 2 秒发一次，测量往返延迟
+            // 心跳定时器：每 2 秒发一次，测量往返延迟（RTT）
             _latencyWatch.Start();
+            _statsWindowStartTicks = _latencyWatch.ElapsedTicks;
             _heartbeatTimer = new System.Windows.Threading.DispatcherTimer
             {
                 Interval = TimeSpan.FromSeconds(2)
@@ -170,8 +177,9 @@ namespace LocalRemoteDesktop
                     _isConnected = true;
                     Dispatcher.Invoke(() =>
                     {
-                        StatusText.Text = "已连接 — 远程桌面";
-                        StatusText.Visibility = Visibility.Collapsed;
+                        // 画面到达前一直显示「等待被控端确认」，避免误以为已经连上。
+                        StatusText.Text = "已连接 — 等待被控端确认接入";
+                        StatusText.Visibility = Visibility.Visible;
                     });
 
                     // 启动剪贴板同步（每 500ms 检测一次）
@@ -208,8 +216,7 @@ namespace LocalRemoteDesktop
 
         private void OnFrameReceived(ProtocolFrame frame)
         {
-            // 统计（原子操作，所有帧类型）
-            _frameCount++;
+            // 带宽统计包含所有入站帧，画面帧率单独统计（见 DisplayImage）。
             _bytesReceived += frame.Payload?.Length ?? 0;
 
             switch (frame.Type)
@@ -224,6 +231,14 @@ namespace LocalRemoteDesktop
 
                 case FrameType.TileEnd:
                     HandleTileEnd();
+                    break;
+
+                case FrameType.SessionInfo:
+                    HandleSessionInfo(frame);
+                    break;
+
+                case FrameType.SessionEnd:
+                    HandleSessionEnd(frame);
                     break;
 
                 case FrameType.FileAccept:
@@ -248,7 +263,9 @@ namespace LocalRemoteDesktop
                     {
                         long sentTicks = BitConverter.ToInt64(frame.Payload, 0);
                         long rttTicks = _latencyWatch.ElapsedTicks - sentTicks;
-                        _estimatedLatencyMs = rttTicks * 1000 / System.Diagnostics.Stopwatch.Frequency;
+                        if (rttTicks < 0)
+                            break;
+                        _roundTripMilliseconds = rttTicks * 1000 / System.Diagnostics.Stopwatch.Frequency;
                     }
                     break;
 
@@ -258,36 +275,128 @@ namespace LocalRemoteDesktop
             }
         }
 
+        private void HandleSessionInfo(ProtocolFrame frame)
+        {
+            var permissions = ProtocolFrame.ParseSessionInfo(frame.Payload);
+            UpdateSessionStatus(permissions);
+        }
+
+        private void HandleSessionEnd(ProtocolFrame frame)
+        {
+            var reason = DecodeMessage(frame.Payload, "被控端结束了本次会话");
+            PostStatus(reason);
+        }
+
+        private void UpdateSessionStatus(SessionPermissions permissions)
+        {
+            var canControl = (permissions & SessionPermissions.ControlInput) != 0;
+            PostStatus(canControl ? "已连接 — 可远程控制" : "已连接 — 只读查看（未授权键鼠）");
+        }
+
+        /// <summary>
+        /// 画面帧：后台解码，界面线程只负责显示。解码期间到达的新帧覆盖旧帧，
+        /// 保证显示的一定是最新画面，同时不会在网络线程上解码 JPEG。
+        /// </summary>
         private void DisplayImage(ProtocolFrame frame)
         {
-            if (_isUpdatingImage) return;
-            _isUpdatingImage = true;
+            if (_isClosing)
+                return;
 
-            Dispatcher.BeginInvoke(new Action(() =>
+            lock (_pendingFrameLock)
+                _pendingJpeg = frame.Payload;
+
+            if (Interlocked.Exchange(ref _isDecodingFrame, 1) == 1)
+                return; // 已有解码线程在跑，它会把最新帧显示出来
+
+            ThreadPool.QueueUserWorkItem(_ => DecodePendingFrames());
+        }
+
+        private void DecodePendingFrames()
+        {
+            try
             {
-                try
+                while (!_isClosing)
                 {
-                    using (var ms = new MemoryStream(frame.Payload))
+                    byte[] jpeg;
+                    lock (_pendingFrameLock)
                     {
-                        var decoder = new System.Windows.Media.Imaging.JpegBitmapDecoder(
-                            ms,
-                            System.Windows.Media.Imaging.BitmapCreateOptions.None,
-                            System.Windows.Media.Imaging.BitmapCacheOption.OnLoad);
-                        var src = decoder.Frames[0];
-
-                        // 直接设为 Image.Source（比 WriteableBitmap 拼贴更简单高效）
-                        src.Freeze();
-                        RemoteImage.Source = src;
-                        _remoteWidth = src.PixelWidth;
-                        _remoteHeight = src.PixelHeight;
+                        jpeg = _pendingJpeg;
+                        _pendingJpeg = null;
                     }
+
+                    if (jpeg == null)
+                        return;
+
+                    var bitmap = DecodeJpeg(jpeg);
+                    if (bitmap != null)
+                        ShowDecodedFrame(bitmap);
                 }
-                catch { }
-                finally
+            }
+            finally
+            {
+                Interlocked.Exchange(ref _isDecodingFrame, 0);
+
+                // 解码期间可能又有新帧进来：此时没有解码线程在跑，必须重新拉起。
+                bool hasPending;
+                lock (_pendingFrameLock)
+                    hasPending = _pendingJpeg != null;
+                if (hasPending && !_isClosing && Interlocked.Exchange(ref _isDecodingFrame, 1) == 0)
+                    ThreadPool.QueueUserWorkItem(_ => DecodePendingFrames());
+            }
+        }
+
+        private static System.Windows.Media.Imaging.BitmapSource DecodeJpeg(byte[] jpeg)
+        {
+            try
+            {
+                using (var ms = new MemoryStream(jpeg))
                 {
-                    _isUpdatingImage = false;
+                    var decoder = new System.Windows.Media.Imaging.JpegBitmapDecoder(
+                        ms,
+                        System.Windows.Media.Imaging.BitmapCreateOptions.None,
+                        System.Windows.Media.Imaging.BitmapCacheOption.OnLoad);
+                    var bitmap = decoder.Frames[0];
+                    bitmap.Freeze();
+                    return bitmap;
                 }
-            }), System.Windows.Threading.DispatcherPriority.Normal);
+            }
+            catch (Exception ex)
+            {
+                System.Diagnostics.Debug.WriteLine($"[Client] JPEG decode failed: {ex.Message}");
+                return null;
+            }
+        }
+
+        private void ShowDecodedFrame(System.Windows.Media.Imaging.BitmapSource bitmap)
+        {
+            if (_isClosing || Dispatcher.HasShutdownStarted)
+                return;
+
+            try
+            {
+                Dispatcher.BeginInvoke(new Action(() =>
+                {
+                    if (_isClosing)
+                        return;
+
+                    RemoteImage.Source = bitmap;
+                    _remoteWidth = bitmap.PixelWidth;
+                    _remoteHeight = bitmap.PixelHeight;
+
+                    // FPS 只统计真正画到屏幕上的帧，协议控制帧不计入。
+                    Interlocked.Increment(ref _displayedFrameCount);
+
+                    if (!_hasReceivedFrame)
+                    {
+                        _hasReceivedFrame = true;
+                        StatusText.Visibility = Visibility.Collapsed;
+                    }
+                }), System.Windows.Threading.DispatcherPriority.Render);
+            }
+            catch (Exception ex)
+            {
+                System.Diagnostics.Debug.WriteLine($"[Client] Show frame failed: {ex.Message}");
+            }
         }
 
         private void OnDisconnected()
@@ -302,6 +411,33 @@ namespace LocalRemoteDesktop
                 StatusText.Text = "连接已断开";
                 StatusText.Visibility = Visibility.Visible;
             }));
+        }
+
+        /// <summary>把状态文字投递到界面线程。窗口关闭后调用是安全的。</summary>
+        private void PostStatus(string text)
+        {
+            if (_isClosing || Dispatcher.HasShutdownStarted)
+                return;
+
+            try
+            {
+                Dispatcher.BeginInvoke(new Action(() =>
+                {
+                    if (_isClosing)
+                        return;
+
+                    StatusText.Text = text;
+                    // 画面已就绪时，状态只在顶部条上短暂显示，不遮挡画面。
+                    StatusText.Visibility = _hasReceivedFrame
+                        ? Visibility.Collapsed
+                        : Visibility.Visible;
+                    ShowStatsBar();
+                }));
+            }
+            catch (Exception ex)
+            {
+                System.Diagnostics.Debug.WriteLine($"[Client] PostStatus failed: {ex.Message}");
+            }
         }
 
         #region 全帧 JPEG 画面（DXGI + 全帧编码）
@@ -352,24 +488,22 @@ namespace LocalRemoteDesktop
 
         private void UpdateStats(object sender, EventArgs e)
         {
-            var elapsed = (DateTime.UtcNow - _statsResetTime).TotalSeconds;
-            if (elapsed <= 0) return;
+            var elapsedTicks = _latencyWatch.ElapsedTicks - _statsWindowStartTicks;
+            var elapsedSeconds = (double)elapsedTicks / System.Diagnostics.Stopwatch.Frequency;
+            if (elapsedSeconds <= 0) return;
 
-            int fps = (int)(_frameCount / elapsed);
-            double kbps = _bytesReceived / elapsed / 1024.0;
+            var displayedFrames = Interlocked.Exchange(ref _displayedFrameCount, 0);
+            var receivedBytes = Interlocked.Exchange(ref _bytesReceived, 0);
+
+            int fps = (int)Math.Round(displayedFrames / elapsedSeconds);
+            double kbps = receivedBytes / elapsedSeconds / 1024.0;
 
             StatsFps.Text = $"FPS: {fps}";
             StatsBandwidth.Text = $"带宽: {kbps:F0} KB/s";
-            StatsLatency.Text = $"延迟: ~{_estimatedLatencyMs}ms";
+            StatsLatency.Text = $"RTT: {_roundTripMilliseconds}ms";
             StatsResolution.Text = $"{_remoteWidth}x{_remoteHeight}";
 
-            // 每秒重置
-            if (elapsed >= 1.0)
-            {
-                _frameCount = 0;
-                _bytesReceived = 0;
-                _statsResetTime = DateTime.UtcNow;
-            }
+            _statsWindowStartTicks = _latencyWatch.ElapsedTicks;
         }
 
         #endregion
@@ -392,6 +526,13 @@ namespace LocalRemoteDesktop
         private void PollClipboard(object sender, EventArgs e)
         {
             if (!_isConnected) return;
+            // 未授权剪贴板时连本机剪贴板都不读，避免无谓占用。
+            if (_client == null ||
+                (_client.Permissions & SessionPermissions.SyncClipboard) == 0)
+            {
+                return;
+            }
+
             try
             {
                 string text;
@@ -410,6 +551,12 @@ namespace LocalRemoteDesktop
 
         private void ReceiveClipboard(ProtocolFrame frame)
         {
+            if (_client == null ||
+                (_client.Permissions & SessionPermissions.SyncClipboard) == 0)
+            {
+                return;
+            }
+
             try
             {
                 var text = System.Text.Encoding.UTF8.GetString(frame.Payload);
@@ -469,11 +616,24 @@ namespace LocalRemoteDesktop
         private FileReplyKind _fileReplyKind;
         private string _fileReplyMessage;
 
+        private bool CanReceiveFiles()
+        {
+            return _isConnected && _client != null &&
+                   (_client.Permissions & SessionPermissions.ReceiveFiles) != 0;
+        }
+
         private void OnSendFile(object sender, RoutedEventArgs e)
         {
             if (!_isConnected)
             {
                 MessageBox.Show("未连接", "提示", MessageBoxButton.OK, MessageBoxImage.Warning);
+                return;
+            }
+
+            if (!CanReceiveFiles())
+            {
+                MessageBox.Show("被控端未授权接收文件。", "提示",
+                    MessageBoxButton.OK, MessageBoxImage.Warning);
                 return;
             }
 
@@ -764,10 +924,32 @@ namespace LocalRemoteDesktop
 
         #region 鼠标事件捕获
 
+        /// <summary>
+        /// 被控端是否授予了键鼠控制权。未收到 SessionInfo（含仅查看）时一律不发送输入。
+        /// </summary>
+        private bool CanControlInput()
+        {
+            if (!_isConnected || _client == null)
+                return false;
+
+            var permissions = _client.Permissions;
+            return (permissions & SessionPermissions.ControlInput) != 0;
+        }
+
+        /// <summary>被控端拒绝注入输入时给用户一次明确提示，而不是静默失败。</summary>
+        private void NotifyReadOnlySession()
+        {
+            if (_hasWarnedReadOnly)
+                return;
+
+            _hasWarnedReadOnly = true;
+            PostStatus("被控端当前只允许查看，键鼠输入未生效");
+        }
+
         protected override void OnMouseMove(MouseEventArgs e)
         {
             base.OnMouseMove(e);
-            if (!_isConnected || _remoteWidth == 0 || _remoteHeight == 0) return;
+            if (!CanControlInput() || _remoteWidth == 0 || _remoteHeight == 0) return;
 
             // 获取鼠标相对于 RemoteImage 控件的位置
             var pos = e.GetPosition(RemoteImage);
@@ -798,6 +980,11 @@ namespace LocalRemoteDesktop
         {
             base.OnMouseDown(e);
             if (!_isConnected) return;
+            if (!CanControlInput())
+            {
+                NotifyReadOnlySession();
+                return;
+            }
 
             FrameType type;
             switch (e.ChangedButton)
@@ -812,6 +999,7 @@ namespace LocalRemoteDesktop
         protected override void OnMouseUp(MouseButtonEventArgs e)
         {
             base.OnMouseUp(e);
+            // 松开事件不看授权：授权在按下期间被收回时，仍要把 Up 发出去，避免被控端残留按下状态。
             if (!_isConnected) return;
 
             FrameType type;
@@ -827,7 +1015,7 @@ namespace LocalRemoteDesktop
         protected override void OnMouseWheel(MouseWheelEventArgs e)
         {
             base.OnMouseWheel(e);
-            if (!_isConnected) return;
+            if (!CanControlInput()) return;
 
             _client?.Send(ProtocolFrame.CreateMouseWheel(e.Delta));
         }
@@ -865,6 +1053,11 @@ namespace LocalRemoteDesktop
         {
             if (!_isConnected) return;
             if (e.Key == Key.Escape || e.Key == Key.F11) return;
+            if (!CanControlInput())
+            {
+                NotifyReadOnlySession();
+                return;
+            }
 
             var vk = KeyInterop.VirtualKeyFromKey(e.Key);
             _client?.Send(ProtocolFrame.CreateKeyEvent(FrameType.KeyDown, vk));
@@ -872,6 +1065,7 @@ namespace LocalRemoteDesktop
 
         private void OnKeyUp(object sender, KeyEventArgs e)
         {
+            // 松开事件不看授权：与鼠标按钮同理，授权在按下期间被收回时仍要补发 KeyUp。
             if (!_isConnected) return;
             if (e.Key == Key.Escape || e.Key == Key.F11) return;
 
@@ -893,6 +1087,12 @@ namespace LocalRemoteDesktop
         private void OnDrop(object sender, DragEventArgs e)
         {
             if (!_isConnected) return;
+            if (!CanReceiveFiles())
+            {
+                PostStatus("被控端未授权接收文件");
+                return;
+            }
+
             if (e.Data.GetDataPresent(DataFormats.FileDrop))
             {
                 var files = (string[])e.Data.GetData(DataFormats.FileDrop);

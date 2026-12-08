@@ -19,6 +19,7 @@ namespace LocalRemoteDesktop.Network
         private NetworkStream _stream;
         private SecureSession _session;
         private Thread _receiveThread;
+        private SessionPermissions _permissions = SessionPermissions.None;
         private bool _running;
         private bool _disposed;
         private int _disconnectSignaled;
@@ -33,6 +34,19 @@ namespace LocalRemoteDesktop.Network
             {
                 lock (_stateLock)
                     return _running && _client != null;
+            }
+        }
+
+        /// <summary>
+        /// 被控端授予本会话的能力。收到 SessionInfo 之前一律按只读处理，
+        /// 避免授权帧到达前把键鼠发出去。
+        /// </summary>
+        public SessionPermissions Permissions
+        {
+            get
+            {
+                lock (_stateLock)
+                    return _permissions;
             }
         }
 
@@ -92,6 +106,7 @@ namespace LocalRemoteDesktop.Network
                         _stream = stream;
                         _session = session;
                         _receiveThread = receiveThread;
+                        _permissions = SessionPermissions.None;
                         _running = true;
                         Interlocked.Exchange(ref _disconnectSignaled, 0);
                         ownershipTransferred = true;
@@ -146,6 +161,13 @@ namespace LocalRemoteDesktop.Network
                     else
                     {
                         businessFrame = incomingFrame;
+                    }
+
+                    // 能力帧由本类消费：它决定了上层能不能注入输入。
+                    if (businessFrame.Type == FrameType.SessionInfo)
+                    {
+                        lock (_stateLock)
+                            _permissions = ProtocolFrame.ParseSessionInfo(businessFrame.Payload);
                     }
 
                     FrameReceived?.Invoke(businessFrame);
@@ -211,6 +233,7 @@ namespace LocalRemoteDesktop.Network
 
                 _disposed = true;
                 _running = false;
+                _permissions = SessionPermissions.None;
                 client = _client;
                 stream = _stream;
                 session = _session;
@@ -252,6 +275,7 @@ namespace LocalRemoteDesktop.Network
                 {
                     wasCurrent = _running;
                     _running = false;
+                    _permissions = SessionPermissions.None;
                     stream = _stream;
                     _client = null;
                     _stream = null;

@@ -43,6 +43,21 @@ namespace LocalRemoteDesktop.Capture
         /// <summary>读取并重置 SizeChanged 标记（ServerRunner 在发送 ScreenInfo 后调用）</summary>
         public void ResetSizeChanged() => SizeChanged = false;
 
+        /// <summary>
+        /// 让下一次捕获必定产出完整画面。
+        /// 新会话不能依赖「画面发生变化」来出图：静止桌面上 DXGI 不再交付新帧，
+        /// 控制端会一直黑屏。清掉变化缓存后，下一次捕获按首帧处理。
+        /// </summary>
+        public void RequestFullFrame()
+        {
+            lock (_captureLock)
+            {
+                _firstFrame = true;
+                _previousFrame = null;
+                SizeChanged = true;
+            }
+        }
+
         private ImageCodecInfo _jpegEncoder;
         private EncoderParameters _encoderParams;
 
@@ -288,10 +303,22 @@ namespace LocalRemoteDesktop.Capture
             if (_dxgiCapture?.Initialized == true && _dxgiCapture.Width > 0)
                 return (_dxgiCapture.Width, _dxgiCapture.Height);
 
+            var bounds = GetCaptureBounds();
+            return (bounds.Width, bounds.Height);
+        }
+
+        /// <summary>
+        /// 当前捕获的显示器在桌面坐标系中的边界。鼠标坐标换算必须用它，
+        /// 保证与画面来源是同一块屏，而不是主屏。
+        /// </summary>
+        public System.Drawing.Rectangle GetCaptureBounds()
+        {
             var screens = System.Windows.Forms.Screen.AllScreens;
-            int idx = Math.Max(0, Math.Min(_monitorIndex, screens.Length - 1));
-            var b = screens[idx].Bounds;
-            return (b.Width, b.Height);
+            if (screens.Length == 0)
+                return new System.Drawing.Rectangle(0, 0, 1, 1);
+
+            int index = Math.Max(0, Math.Min(_monitorIndex, screens.Length - 1));
+            return screens[index].Bounds;
         }
 
         /// <summary>获取系统显示器数量</summary>

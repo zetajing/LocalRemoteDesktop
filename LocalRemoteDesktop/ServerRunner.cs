@@ -1,6 +1,8 @@
 using System;
+using System.Drawing;
 using System.IO;
 using System.Threading;
+using System.Windows;
 using LocalRemoteDesktop.Capture;
 using LocalRemoteDesktop.Input;
 using LocalRemoteDesktop.Models;
@@ -12,10 +14,9 @@ namespace LocalRemoteDesktop
     /// <summary>
     /// 被控端后台运行器 — 监听连接、发送屏幕、接收输入
     ///
-    /// v2 改进：
-    /// - DXGI 截屏（延迟 ~8ms vs 旧版 GDI ~38ms）
-    /// - 全帧 JPEG 传输（去掉瓦片系统）
-    /// - 自适应帧率（DXGI 自带 vsync 同步）
+    /// 每个会话都从「本机确认」开始：RemoteServer 认证通过后不会直接放行，
+    /// 而是等这里弹窗裁决。裁决结果决定授予哪些能力，也决定本运行器
+    /// 为这个会话记账的输入状态（断开时统一释放）。
     /// </summary>
     public class ServerRunner : IDisposable
     {
@@ -28,6 +29,10 @@ namespace LocalRemoteDesktop
         private bool _screenInfoSent; // 是否已发送分辨率信息，分辨率变化后重置
         private readonly object _disposeLock = new object();
         private bool _disposed;
+
+        private readonly object _sessionLock = new object();
+        private SessionPermissions _sessionPermissions = SessionPermissions.None;
+        private InputSession _inputSession;
 
         public void Start(int port, string accessCode, int jpegQuality = 80, int monitorIndex = 0)
         {
@@ -47,6 +52,8 @@ namespace LocalRemoteDesktop
             _screenInfoSent = false;
 
             _server.FrameReceived += OnFrameReceived;
+            _server.ConnectionRequested += OnConnectionRequested;
+            _server.SessionStarted += OnSessionStarted;
             _server.Start(port, accessCode, accessCodeEnabled);
 
             // 首次立即触发，之后每帧完成后才安排下一帧（绝不重叠）
@@ -63,6 +70,61 @@ namespace LocalRemoteDesktop
             _screenInfoSent = false;
         }
 
+        /// <summary>
+        /// 本机裁决接入申请。必须在后台线程处理：RemoteServer 在接收线程上同步触发本事件，
+        /// 在这里直接 ShowDialog 会阻塞接收线程。
+        /// </summary>
+        private void OnConnectionRequested(ConnectionRequest request)
+        {
+            var worker = new Thread(() => ResolveConnectionRequest(request))
+            {
+                IsBackground = true,
+                Name = "ServerApprovalPrompt"
+            };
+            worker.Start();
+        }
+
+        private void ResolveConnectionRequest(ConnectionRequest request)
+        {
+            var application = Application.Current;
+            if (application == null || _disposed)
+            {
+                request.TryResolve(SessionVerdict.Deny);
+                return;
+            }
+
+            try
+            {
+                application.Dispatcher.Invoke(new Action(() =>
+                {
+                    if (_disposed)
+                    {
+                        request.TryResolve(SessionVerdict.Deny);
+                        return;
+                    }
+
+                    var dialog = new ConnectionApprovalDialog(request.RemoteAddress);
+                    dialog.ShowDialog();
+                    request.TryResolve(dialog.Verdict);
+                }));
+            }
+            catch (Exception ex)
+            {
+                System.Diagnostics.Debug.WriteLine(
+                    $"[Server] Approval prompt failed: {ex.Message}");
+                request.TryResolve(SessionVerdict.Deny);
+            }
+        }
+
+        /// <summary>
+        /// 新会话已放行：建立本会话的输入记账表，并要求下一次捕获立即产出完整首帧。
+        /// 在 RemoteServer 启动接收线程之前同步调用。
+        /// </summary>
+        private void OnSessionStarted(SessionPermissions permissions)
+        {
+            BeginSession(permissions);
+        }
+
         private void SendScreenFrame(object state)
         {
             try
@@ -72,8 +134,9 @@ namespace LocalRemoteDesktop
 
                 if (!_server.IsConnected)
                 {
+                    // 断线后既不能留下按下的键鼠，也不能留下半截的接收文件。
+                    EndSessionState(null);
                     AbortActiveFileTransfer(false, null);
-                    _screenInfoSent = false;
                     ScheduleNextFrame();
                     return;
                 }
@@ -146,28 +209,29 @@ namespace LocalRemoteDesktop
                         {
                             var x = BitConverter.ToSingle(frame.Payload, 0);
                             var y = BitConverter.ToSingle(frame.Payload, 4);
-                            InputSimulator.MoveMouse(x, y);
+                            // 必须用采集所用的显示器边界，否则非主屏会话光标会偏到主屏。
+                            InputSimulator.MoveMouse(x, y, _capture.GetCaptureBounds());
                         }
                         break;
 
                     case FrameType.MouseLeftDown:
-                        InputSimulator.MouseLeftDown();
+                        WithInputSession(session => session.MouseDown(InputSession.MouseButtonKind.Left));
                         break;
 
                     case FrameType.MouseLeftUp:
-                        InputSimulator.MouseLeftUp();
+                        WithInputSession(session => session.MouseUp(InputSession.MouseButtonKind.Left));
                         break;
 
                     case FrameType.MouseRightDown:
-                        InputSimulator.MouseRightDown();
+                        WithInputSession(session => session.MouseDown(InputSession.MouseButtonKind.Right));
                         break;
 
                     case FrameType.MouseRightUp:
-                        InputSimulator.MouseRightUp();
+                        WithInputSession(session => session.MouseUp(InputSession.MouseButtonKind.Right));
                         break;
 
                     case FrameType.MouseWheel:
-                        if (frame.Payload.Length >= 4)
+                        if (frame.Payload.Length >= 4 && HasPermission(SessionPermissions.ControlInput))
                         {
                             var delta = BitConverter.ToInt32(frame.Payload, 0);
                             InputSimulator.MouseWheel(delta);
@@ -178,7 +242,7 @@ namespace LocalRemoteDesktop
                         if (frame.Payload.Length >= 4)
                         {
                             var vk = BitConverter.ToInt32(frame.Payload, 0);
-                            InputSimulator.KeyDown(vk);
+                            WithInputSession(session => session.KeyDown(vk));
                         }
                         break;
 
@@ -186,7 +250,7 @@ namespace LocalRemoteDesktop
                         if (frame.Payload.Length >= 4)
                         {
                             var vk = BitConverter.ToInt32(frame.Payload, 0);
-                            InputSimulator.KeyUp(vk);
+                            WithInputSession(session => session.KeyUp(vk));
                         }
                         break;
 
@@ -197,11 +261,17 @@ namespace LocalRemoteDesktop
 
                     // ---- 剪贴板同步 ----
                     case FrameType.ClipboardText:
-                        SetServerClipboard(frame);
+                        if (HasPermission(SessionPermissions.SyncClipboard))
+                            SetServerClipboard(frame);
                         break;
 
                     // ---- 文件传输 ----
                     case FrameType.FileRequest:
+                        if (!HasPermission(SessionPermissions.ReceiveFiles))
+                        {
+                            RejectFileRequest("被控端未授权接收文件");
+                            break;
+                        }
                         HandleFileRequest(frame);
                         break;
 
@@ -219,6 +289,80 @@ namespace LocalRemoteDesktop
                 // 忽略异常
             }
         }
+
+        #region 会话授权与输入释放
+
+        private bool HasPermission(SessionPermissions permission)
+        {
+            lock (_sessionLock)
+                return (_sessionPermissions & permission) == permission;
+        }
+
+        /// <summary>
+        /// 会话结束：释放本会话按下的所有键和按钮，并清空会话状态。
+        /// 幂等——没有会话时调用不做任何事。
+        /// </summary>
+        private void EndSessionState(string reason)
+        {
+            InputSession inputSession;
+            lock (_sessionLock)
+            {
+                inputSession = _inputSession;
+                _inputSession = null;
+                _sessionPermissions = SessionPermissions.None;
+            }
+
+            if (inputSession == null)
+                return;
+
+            if (inputSession.ReleaseAll())
+            {
+                System.Diagnostics.Debug.WriteLine(
+                    $"[Server] Released held input. Reason: {reason ?? "会话结束"}");
+            }
+        }
+
+        /// <summary>
+        /// 会话已就绪时执行输入操作。会话未就绪、没有控制权限或会话正在结束时直接丢弃，
+        /// 避免把键鼠注入到已经被本机用户接管的桌面。
+        /// </summary>
+        private void WithInputSession(Action<InputSession> action)
+        {
+            InputSession session;
+            lock (_sessionLock)
+            {
+                if (_inputSession == null ||
+                    (_sessionPermissions & SessionPermissions.ControlInput) == 0)
+                {
+                    return;
+                }
+
+                session = _inputSession;
+            }
+
+            action(session);
+        }
+
+        /// <summary>
+        /// 服务端放行了一个新会话后调用：开一张新的输入记账表，并要求下一次捕获出完整首帧。
+        /// </summary>
+        private void BeginSession(SessionPermissions permissions)
+        {
+            EndSessionState("新会话替换旧会话");
+
+            lock (_sessionLock)
+            {
+                _sessionPermissions = permissions;
+                _inputSession = new InputSession();
+            }
+
+            _capture.RequestFullFrame();
+            _screenInfoSent = false;
+            System.Diagnostics.Debug.WriteLine(
+                $"[Server] Session started with permissions {permissions}");
+        }
+
+        #endregion
 
         #region 文件接收
 
@@ -615,6 +759,7 @@ namespace LocalRemoteDesktop
             _clipboardTimer = new Timer(_ =>
             {
                 if (!_running || !_server.IsConnected) return;
+                if (!HasPermission(SessionPermissions.SyncClipboard)) return;
                 if (Interlocked.Exchange(ref _clipboardPollInProgress, 1) != 0)
                     return;
 
@@ -690,9 +835,15 @@ namespace LocalRemoteDesktop
                 _clipboardTimer = null;
                 clipboardTimer?.Dispose();
 
+                // 必须在关闭连接之前释放：断线时控制端已无法补发 KeyUp/MouseUp。
+                EndSessionState("被控端已停止");
                 AbortActiveFileTransfer(false, null);
                 if (_server != null)
+                {
                     _server.FrameReceived -= OnFrameReceived;
+                    _server.ConnectionRequested -= OnConnectionRequested;
+                    _server.SessionStarted -= OnSessionStarted;
+                }
                 _server?.Dispose();
                 _capture?.Dispose();
             }

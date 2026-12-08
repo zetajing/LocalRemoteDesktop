@@ -64,6 +64,14 @@ namespace LocalRemoteDesktop.Models
         /// <summary>Tile本帧发送完毕 (Server → Client) 通知客户端刷新画面</summary>
         TileEnd = 0x22,
 
+        // ---- 会话授权（服务端在每个新会话开始时下发，控制端据此决定是否注入输入）----
+
+        /// <summary>会话能力 (Server → Client) payload: [1byte 能力位]</summary>
+        SessionInfo = 0x23,
+
+        /// <summary>会话结束原因 (Server → Client) payload: UTF8 文本，随后服务端关闭连接</summary>
+        SessionEnd = 0x24,
+
         // ---- 安全握手与加密信道（不得作为业务帧直接分发）----
 
         /// <summary>客户端握手问候</summary>
