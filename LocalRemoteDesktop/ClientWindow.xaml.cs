@@ -20,8 +20,6 @@ namespace LocalRemoteDesktop
         private bool _statsBarPinned; // F12 固定显示
         private readonly string _targetHost;
         private readonly int _targetPort;
-        private readonly bool _accessCodeEnabled;
-        private string _accessCode;
         private volatile bool _isClosing;
         private bool _hasWarnedReadOnly;
 
@@ -42,24 +40,15 @@ namespace LocalRemoteDesktop
         private int _isDecodingFrame;
         private volatile bool _hasReceivedFrame;
 
-        public ClientWindow(string host, int port, string accessCode)
-            : this(host, port, accessCode, true)
-        {
-        }
-
-        public ClientWindow(string host, int port, string accessCode, bool accessCodeEnabled)
+        public ClientWindow(string host, int port)
         {
             if (string.IsNullOrWhiteSpace(host))
                 throw new ArgumentException("远程主机不能为空。", nameof(host));
             if (port < 1 || port > 65535)
                 throw new ArgumentOutOfRangeException(nameof(port));
-            if (accessCodeEnabled && string.IsNullOrWhiteSpace(accessCode))
-                throw new ArgumentException("访问码不能为空。", nameof(accessCode));
 
             _targetHost = host;
             _targetPort = port;
-            _accessCodeEnabled = accessCodeEnabled;
-            _accessCode = accessCode;
 
             InitializeComponent();
             _screen = System.Windows.Forms.Screen.PrimaryScreen;
@@ -164,10 +153,8 @@ namespace LocalRemoteDesktop
                 _client.FrameReceived += OnFrameReceived;
                 _client.Disconnected += OnDisconnected;
 
-                if (_client.Connect(
-                    _targetHost, _targetPort, _accessCode, _accessCodeEnabled))
+                if (_client.Connect(_targetHost, _targetPort))
                 {
-                    _accessCode = null;
                     if (_isClosing)
                     {
                         _client.Dispose();
@@ -177,8 +164,8 @@ namespace LocalRemoteDesktop
                     _isConnected = true;
                     Dispatcher.Invoke(() =>
                     {
-                        // 画面到达前一直显示「等待被控端确认」，避免误以为已经连上。
-                        StatusText.Text = "已连接 — 等待被控端确认接入";
+                        // 画面到达前先提示正在接收，避免误以为已经出图。
+                        StatusText.Text = "已连接 — 正在接收画面";
                         StatusText.Visibility = Visibility.Visible;
                     });
 
@@ -191,7 +178,7 @@ namespace LocalRemoteDesktop
                     {
                         Dispatcher.Invoke(() =>
                         {
-                            StatusText.Text = $"无法连接到 {_targetHost}:{_targetPort}，请检查地址和访问码";
+                            StatusText.Text = $"无法连接到 {_targetHost}:{_targetPort}，请检查地址和对方是否已启动";
                         });
                     }
                 }
@@ -207,10 +194,6 @@ namespace LocalRemoteDesktop
                         StatusText.Visibility = Visibility.Visible;
                     }));
                 }
-            }
-            finally
-            {
-                _accessCode = null;
             }
         }
 
@@ -235,10 +218,6 @@ namespace LocalRemoteDesktop
 
                 case FrameType.SessionInfo:
                     HandleSessionInfo(frame);
-                    break;
-
-                case FrameType.SessionEnd:
-                    HandleSessionEnd(frame);
                     break;
 
                 case FrameType.FileAccept:
@@ -279,12 +258,6 @@ namespace LocalRemoteDesktop
         {
             var permissions = ProtocolFrame.ParseSessionInfo(frame.Payload);
             UpdateSessionStatus(permissions);
-        }
-
-        private void HandleSessionEnd(ProtocolFrame frame)
-        {
-            var reason = DecodeMessage(frame.Payload, "被控端结束了本次会话");
-            PostStatus(reason);
         }
 
         private void UpdateSessionStatus(SessionPermissions permissions)

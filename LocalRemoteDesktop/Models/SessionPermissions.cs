@@ -3,7 +3,8 @@ using System;
 namespace LocalRemoteDesktop.Models
 {
     /// <summary>
-    /// 被控端授予某个会话的能力。默认只读：没有任何位就是「仅查看」。
+    /// 被控端授予某个会话的能力。无认证版本恒为 <see cref="All"/>，
+    /// 保留位定义是为了控制端仍能按能力决定是否注入输入，后续恢复分项授权时不用改协议。
     /// </summary>
     [Flags]
     public enum SessionPermissions : byte
@@ -18,18 +19,8 @@ namespace LocalRemoteDesktop.Models
 
         /// <summary>允许向被控端桌面写入文件</summary>
         ReceiveFiles = 1 << 2,
-    }
 
-    /// <summary>被控端对连接请求的裁决结果。</summary>
-    public enum SessionVerdict
-    {
-        /// <summary>同意接入，并授予请求的能力</summary>
-        Approve,
-
-        /// <summary>同意接入，但仅限查看</summary>
-        ApproveViewOnly,
-
-        /// <summary>拒绝接入</summary>
-        Deny,
+        /// <summary>全部能力</summary>
+        All = ControlInput | SyncClipboard | ReceiveFiles,
     }
 }

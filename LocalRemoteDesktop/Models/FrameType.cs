@@ -68,25 +68,5 @@ namespace LocalRemoteDesktop.Models
 
         /// <summary>会话能力 (Server → Client) payload: [1byte 能力位]</summary>
         SessionInfo = 0x23,
-
-        /// <summary>会话结束原因 (Server → Client) payload: UTF8 文本，随后服务端关闭连接</summary>
-        SessionEnd = 0x24,
-
-        // ---- 安全握手与加密信道（不得作为业务帧直接分发）----
-
-        /// <summary>客户端握手问候</summary>
-        ClientHello = 0xE0,
-
-        /// <summary>服务端随机挑战与身份凭据</summary>
-        ServerChallenge = 0xE1,
-
-        /// <summary>客户端挑战响应</summary>
-        ClientProof = 0xE2,
-
-        /// <summary>服务端确认认证完成</summary>
-        ServerProof = 0xE3,
-
-        /// <summary>认证后的加密业务帧外层</summary>
-        SecureData = 0xE4,
     }
 }

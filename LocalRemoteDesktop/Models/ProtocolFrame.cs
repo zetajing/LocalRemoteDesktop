@@ -12,14 +12,6 @@ namespace LocalRemoteDesktop.Models
         /// <summary>最大单帧负载 (10 MB)</summary>
         public const int MaxPayloadSize = 10 * 1024 * 1024;
 
-        /// <summary>
-        /// 加密外层的最大负载。它包含业务帧头、序号、IV、PKCS#7 填充和认证标签。
-        /// </summary>
-        public const int MaxSecurePayloadSize = MaxPayloadSize + 72;
-
-        /// <summary>握手帧仅包含版本、随机数和 HMAC，不应承载任意数据。</summary>
-        public const int MaxHandshakePayloadSize = 256;
-
         public FrameType Type { get; set; }
         public byte[] Payload { get; set; } = Array.Empty<byte>();
 
@@ -77,15 +69,8 @@ namespace LocalRemoteDesktop.Models
         /// </summary>
         public static ProtocolFrame ReadFrom(Stream stream)
         {
-            return ReadFrom(stream, MaxSecurePayloadSize);
-        }
-
-        internal static ProtocolFrame ReadFrom(Stream stream, int transportPayloadLimit)
-        {
             if (stream == null)
                 throw new ArgumentNullException(nameof(stream));
-            if (transportPayloadLimit < 0)
-                throw new ArgumentOutOfRangeException(nameof(transportPayloadLimit));
 
             var header = new byte[5];
             ReadExactly(stream, header, 0, header.Length);
@@ -93,32 +78,12 @@ namespace LocalRemoteDesktop.Models
             var type = (FrameType)header[0];
             var payloadLength = ReadInt32LittleEndian(header, 1);
             ValidatePayloadLength(type, payloadLength);
-            if (payloadLength > transportPayloadLimit)
-                throw new InvalidDataException("协议帧超过当前阶段允许的长度。");
 
             var payload = new byte[payloadLength];
             if (payloadLength > 0)
                 ReadExactly(stream, payload, 0, payloadLength);
 
             return new ProtocolFrame(type, payload);
-        }
-
-        /// <summary>安全控制类型不会被作为普通业务帧分发。</summary>
-        public static bool IsSecurityFrameType(FrameType type)
-        {
-            return type == FrameType.ClientHello ||
-                   type == FrameType.ServerChallenge ||
-                   type == FrameType.ClientProof ||
-                   type == FrameType.ServerProof ||
-                   type == FrameType.SecureData;
-        }
-
-        public static bool IsHandshakeFrameType(FrameType type)
-        {
-            return type == FrameType.ClientHello ||
-                   type == FrameType.ServerChallenge ||
-                   type == FrameType.ClientProof ||
-                   type == FrameType.ServerProof;
         }
 
         /// <summary>构造鼠标移动帧（归一化坐标 0.0-1.0，参考 CrossDesk 设计）</summary>
@@ -182,16 +147,7 @@ namespace LocalRemoteDesktop.Models
 
         private static bool IsValidPayloadLength(FrameType type, int payloadLength)
         {
-            if (payloadLength < 0)
-                return false;
-
-            if (type == FrameType.SecureData)
-                return payloadLength <= MaxSecurePayloadSize;
-
-            if (IsHandshakeFrameType(type))
-                return payloadLength <= MaxHandshakePayloadSize;
-
-            return payloadLength <= MaxPayloadSize;
+            return payloadLength >= 0 && payloadLength <= MaxPayloadSize;
         }
 
         private static void ValidatePayloadLength(FrameType type, int payloadLength)

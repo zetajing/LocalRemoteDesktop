@@ -2,12 +2,11 @@ using System;
 using System.Net.Sockets;
 using System.Threading;
 using LocalRemoteDesktop.Models;
-using LocalRemoteDesktop.Security;
 
 namespace LocalRemoteDesktop.Network
 {
     /// <summary>
-    /// 控制端。启用访问码时完成挑战响应；关闭访问码时直接传输协议帧。
+    /// 控制端。局域网内明文直连：不认证、不加密。
     /// </summary>
     public class RemoteClient : IDisposable
     {
@@ -17,7 +16,6 @@ namespace LocalRemoteDesktop.Network
 
         private TcpClient _client;
         private NetworkStream _stream;
-        private SecureSession _session;
         private Thread _receiveThread;
         private SessionPermissions _permissions = SessionPermissions.None;
         private bool _running;
@@ -38,7 +36,7 @@ namespace LocalRemoteDesktop.Network
         }
 
         /// <summary>
-        /// 被控端授予本会话的能力。收到 SessionInfo 之前一律按只读处理，
+        /// 被控端授予本会话的能力。收到 SessionInfo 之前按只读处理，
         /// 避免授权帧到达前把键鼠发出去。
         /// </summary>
         public SessionPermissions Permissions
@@ -50,18 +48,12 @@ namespace LocalRemoteDesktop.Network
             }
         }
 
-        public bool Connect(string host, int port, string accessCode)
-        {
-            return Connect(host, port, accessCode, true);
-        }
-
-        public bool Connect(string host, int port, string accessCode, bool accessCodeEnabled)
+        public bool Connect(string host, int port)
         {
             lock (_connectLock)
             {
                 TcpClient client = null;
                 NetworkStream stream = null;
-                SecureSession session = null;
                 var ownershipTransferred = false;
 
                 try
@@ -79,22 +71,17 @@ namespace LocalRemoteDesktop.Network
 
                     client = new TcpClient
                     {
-                        ReceiveTimeout = 10000,
+                        ReceiveTimeout = 0, // 长连接，不设读超时
                         SendTimeout = 5000,
                         NoDelay = true
                     };
                     client.Connect(host, port);
                     stream = client.GetStream();
 
-                    // 握手在当前线程完成；认证成功前不启动业务接收，也不触发 FrameReceived。
-                    if (accessCodeEnabled)
-                        session = SecureHandshake.AuthenticateClient(stream, accessCode);
-
-                    var receiveThread = new Thread(
-                        () => ReceiveLoop(client, stream, session))
+                    var receiveThread = new Thread(() => ReceiveLoop(client, stream))
                     {
                         IsBackground = true,
-                        Name = "ClientSecureReceive"
+                        Name = "ClientReceive"
                     };
 
                     lock (_stateLock)
@@ -104,7 +91,6 @@ namespace LocalRemoteDesktop.Network
 
                         _client = client;
                         _stream = stream;
-                        _session = session;
                         _receiveThread = receiveThread;
                         _permissions = SessionPermissions.None;
                         _running = true;
@@ -118,7 +104,7 @@ namespace LocalRemoteDesktop.Network
                     }
                     catch
                     {
-                        DisconnectConnection(client, session, false);
+                        DisconnectConnection(client, false);
                         throw;
                     }
 
@@ -127,11 +113,10 @@ namespace LocalRemoteDesktop.Network
                 catch (Exception ex)
                 {
                     System.Diagnostics.Debug.WriteLine(
-                        $"[RemoteClient] Connect/authentication failed: {ex.Message}");
+                        $"[RemoteClient] Connect failed: {ex.Message}");
 
                     if (!ownershipTransferred)
                     {
-                        session?.Dispose();
                         stream?.Close();
                         client?.Close();
                     }
@@ -140,56 +125,40 @@ namespace LocalRemoteDesktop.Network
             }
         }
 
-        private void ReceiveLoop(
-            TcpClient client,
-            NetworkStream stream,
-            SecureSession session)
+        private void ReceiveLoop(TcpClient client, NetworkStream stream)
         {
             try
             {
-                while (IsCurrentConnection(client, session))
+                while (IsCurrentConnection(client))
                 {
-                    var incomingFrame = ProtocolFrame.ReadFrom(stream);
-                    ProtocolFrame businessFrame;
-                    if (session != null)
-                    {
-                        if (incomingFrame.Type != FrameType.SecureData)
-                            throw new InvalidOperationException("认证后收到非加密协议帧。");
-
-                        businessFrame = session.Unprotect(incomingFrame);
-                    }
-                    else
-                    {
-                        businessFrame = incomingFrame;
-                    }
+                    var frame = ProtocolFrame.ReadFrom(stream);
 
                     // 能力帧由本类消费：它决定了上层能不能注入输入。
-                    if (businessFrame.Type == FrameType.SessionInfo)
+                    if (frame.Type == FrameType.SessionInfo)
                     {
                         lock (_stateLock)
-                            _permissions = ProtocolFrame.ParseSessionInfo(businessFrame.Payload);
+                            _permissions = ProtocolFrame.ParseSessionInfo(frame.Payload);
                     }
 
-                    FrameReceived?.Invoke(businessFrame);
+                    FrameReceived?.Invoke(frame);
                 }
             }
             catch (Exception ex)
             {
                 System.Diagnostics.Debug.WriteLine(
-                    $"[RemoteClient] Secure receive failed: {ex.Message}");
+                    $"[RemoteClient] Receive failed: {ex.Message}");
             }
             finally
             {
-                DisconnectConnection(client, session, true);
+                DisconnectConnection(client, true);
             }
         }
 
-        /// <summary>发送一帧数据（线程安全；启用访问码时使用 SecureData）。</summary>
+        /// <summary>发送一帧数据（线程安全）。</summary>
         public void Send(ProtocolFrame frame)
         {
             TcpClient client;
             NetworkStream stream;
-            SecureSession session;
 
             lock (_sendLock)
             {
@@ -200,22 +169,19 @@ namespace LocalRemoteDesktop.Network
 
                     client = _client;
                     stream = _stream;
-                    session = _session;
                 }
 
                 try
                 {
-                    var data = session == null
-                        ? frame.Serialize()
-                        : session.Protect(frame).Serialize();
+                    var data = frame.Serialize();
                     stream.Write(data, 0, data.Length);
                     stream.Flush();
                 }
                 catch (Exception ex)
                 {
                     System.Diagnostics.Debug.WriteLine(
-                        $"[RemoteClient] Secure send failed: {ex.Message}");
-                    DisconnectConnection(client, session, true);
+                        $"[RemoteClient] Send failed: {ex.Message}");
+                    DisconnectConnection(client, true);
                 }
             }
         }
@@ -224,7 +190,6 @@ namespace LocalRemoteDesktop.Network
         {
             TcpClient client;
             NetworkStream stream;
-            SecureSession session;
 
             lock (_stateLock)
             {
@@ -236,42 +201,31 @@ namespace LocalRemoteDesktop.Network
                 _permissions = SessionPermissions.None;
                 client = _client;
                 stream = _stream;
-                session = _session;
                 _client = null;
                 _stream = null;
-                _session = null;
                 _receiveThread = null;
             }
 
             stream?.Close();
             client?.Close();
-            session?.Dispose();
         }
 
-        private bool IsCurrentConnection(
-            TcpClient client,
-            SecureSession session)
+        private bool IsCurrentConnection(TcpClient client)
         {
             lock (_stateLock)
             {
-                return _running &&
-                       ReferenceEquals(_client, client) &&
-                       ReferenceEquals(_session, session);
+                return _running && ReferenceEquals(_client, client);
             }
         }
 
-        private void DisconnectConnection(
-            TcpClient client,
-            SecureSession session,
-            bool notify)
+        private void DisconnectConnection(TcpClient client, bool notify)
         {
             NetworkStream stream = null;
             var wasCurrent = false;
 
             lock (_stateLock)
             {
-                if (ReferenceEquals(_client, client) &&
-                    ReferenceEquals(_session, session))
+                if (ReferenceEquals(_client, client))
                 {
                     wasCurrent = _running;
                     _running = false;
@@ -279,14 +233,12 @@ namespace LocalRemoteDesktop.Network
                     stream = _stream;
                     _client = null;
                     _stream = null;
-                    _session = null;
                     _receiveThread = null;
                 }
             }
 
             stream?.Close();
             client?.Close();
-            session?.Dispose();
 
             if (notify && wasCurrent &&
                 Interlocked.Exchange(ref _disconnectSignaled, 1) == 0)

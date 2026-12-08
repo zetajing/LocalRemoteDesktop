@@ -1,8 +1,6 @@
 using System;
-using System.Drawing;
 using System.IO;
 using System.Threading;
-using System.Windows;
 using LocalRemoteDesktop.Capture;
 using LocalRemoteDesktop.Input;
 using LocalRemoteDesktop.Models;
@@ -14,9 +12,8 @@ namespace LocalRemoteDesktop
     /// <summary>
     /// 被控端后台运行器 — 监听连接、发送屏幕、接收输入
     ///
-    /// 每个会话都从「本机确认」开始：RemoteServer 认证通过后不会直接放行，
-    /// 而是等这里弹窗裁决。裁决结果决定授予哪些能力，也决定本运行器
-    /// 为这个会话记账的输入状态（断开时统一释放）。
+    /// 局域网明文直连：连接一建立就开会话、出画面，不做认证和本机确认。
+    /// 运行器仍按会话记账按下的键鼠，断开时统一释放。
     /// </summary>
     public class ServerRunner : IDisposable
     {
@@ -34,17 +31,7 @@ namespace LocalRemoteDesktop
         private SessionPermissions _sessionPermissions = SessionPermissions.None;
         private InputSession _inputSession;
 
-        public void Start(int port, string accessCode, int jpegQuality = 80, int monitorIndex = 0)
-        {
-            Start(port, accessCode, true, jpegQuality, monitorIndex);
-        }
-
-        public void Start(
-            int port,
-            string accessCode,
-            bool accessCodeEnabled,
-            int jpegQuality = 80,
-            int monitorIndex = 0)
+        public void Start(int port, int jpegQuality = 80, int monitorIndex = 0)
         {
             _server = new RemoteServer();
             _capture = new ScreenCapture(jpegQuality, monitorIndex);
@@ -52,9 +39,8 @@ namespace LocalRemoteDesktop
             _screenInfoSent = false;
 
             _server.FrameReceived += OnFrameReceived;
-            _server.ConnectionRequested += OnConnectionRequested;
             _server.SessionStarted += OnSessionStarted;
-            _server.Start(port, accessCode, accessCodeEnabled);
+            _server.Start(port);
 
             // 首次立即触发，之后每帧完成后才安排下一帧（绝不重叠）
             _sendTimer = new Timer(SendScreenFrame, null, 0, Timeout.Infinite);
@@ -71,53 +57,7 @@ namespace LocalRemoteDesktop
         }
 
         /// <summary>
-        /// 本机裁决接入申请。必须在后台线程处理：RemoteServer 在接收线程上同步触发本事件，
-        /// 在这里直接 ShowDialog 会阻塞接收线程。
-        /// </summary>
-        private void OnConnectionRequested(ConnectionRequest request)
-        {
-            var worker = new Thread(() => ResolveConnectionRequest(request))
-            {
-                IsBackground = true,
-                Name = "ServerApprovalPrompt"
-            };
-            worker.Start();
-        }
-
-        private void ResolveConnectionRequest(ConnectionRequest request)
-        {
-            var application = Application.Current;
-            if (application == null || _disposed)
-            {
-                request.TryResolve(SessionVerdict.Deny);
-                return;
-            }
-
-            try
-            {
-                application.Dispatcher.Invoke(new Action(() =>
-                {
-                    if (_disposed)
-                    {
-                        request.TryResolve(SessionVerdict.Deny);
-                        return;
-                    }
-
-                    var dialog = new ConnectionApprovalDialog(request.RemoteAddress);
-                    dialog.ShowDialog();
-                    request.TryResolve(dialog.Verdict);
-                }));
-            }
-            catch (Exception ex)
-            {
-                System.Diagnostics.Debug.WriteLine(
-                    $"[Server] Approval prompt failed: {ex.Message}");
-                request.TryResolve(SessionVerdict.Deny);
-            }
-        }
-
-        /// <summary>
-        /// 新会话已放行：建立本会话的输入记账表，并要求下一次捕获立即产出完整首帧。
+        /// 新会话已建立：建立本会话的输入记账表，并要求下一次捕获立即产出完整首帧。
         /// 在 RemoteServer 启动接收线程之前同步调用。
         /// </summary>
         private void OnSessionStarted(SessionPermissions permissions)
@@ -841,7 +781,6 @@ namespace LocalRemoteDesktop
                 if (_server != null)
                 {
                     _server.FrameReceived -= OnFrameReceived;
-                    _server.ConnectionRequested -= OnConnectionRequested;
                     _server.SessionStarted -= OnSessionStarted;
                 }
                 _server?.Dispose();
