@@ -1,4 +1,5 @@
 using System;
+using System.Collections.Generic;
 using System.IO;
 using System.Threading;
 using LocalRemoteDesktop.Capture;
@@ -50,6 +51,9 @@ namespace LocalRemoteDesktop
 
             // 首次立即触发，之后每帧完成后才安排下一帧（绝不重叠）
             _sendTimer = new Timer(SendScreenFrame, null, 0, Timeout.Infinite);
+
+            // 发送与采集解耦：网络慢时丢旧帧，不拖住编码线程。
+            StartFrameSender();
 
             // 启动剪贴板同步
             StartClipboardSync();
@@ -104,7 +108,9 @@ namespace LocalRemoteDesktop
 
                 try
                 {
+                    var captureWatch = System.Diagnostics.Stopwatch.StartNew();
                     var tiles = _capture.CaptureChangedTiles();
+                    captureWatch.Stop();
 
                     if (tiles.Count == 0)
                     {
@@ -124,16 +130,14 @@ namespace LocalRemoteDesktop
                         _server.Send(new ProtocolFrame(FrameType.ScreenInfo, info));
                     }
 
-                    // 发送画面。每个 Tile 自带坐标，控制端按坐标贴到画布上；
-                    // 静止界面通常只有光标附近一小块，体积和编码耗时都随之下降。
-                    foreach (var tile in tiles)
-                    {
-                        _server.Send(ProtocolFrame.CreateTile(
-                            tile.X, tile.Y, tile.Width, tile.Height, tile.JpegData));
-                    }
+                    // 画面帧只入队，不在这里等网络写完：
+                    // 发送慢时丢旧帧保新帧，编码线程可以继续采下一帧。
+                    var sendWatch = System.Diagnostics.Stopwatch.StartNew();
+                    var frame = new PendingFrame(tiles);
+                    EnqueueFrame(frame);
+                    sendWatch.Stop();
 
-                    // 帧结束标记
-                    _server.Send(new ProtocolFrame(FrameType.TileEnd, Array.Empty<byte>()));
+                    FrameDiagnostics.Record(captureWatch.ElapsedMilliseconds, sendWatch.ElapsedMilliseconds, tiles);
                 }
                 finally
                 {
@@ -159,6 +163,99 @@ namespace LocalRemoteDesktop
                 _sendTimer?.Change(NextFrameDelayMilliseconds, Timeout.Infinite);
             }
         }
+
+        #region 画面发送队列
+
+        /// <summary>等待发送的一帧画面。</summary>
+        private sealed class PendingFrame
+        {
+            internal PendingFrame(IList<ScreenCapture.TileInfo> tiles)
+            {
+                Tiles = tiles;
+            }
+
+            internal IList<ScreenCapture.TileInfo> Tiles { get; }
+        }
+
+        private readonly object _frameQueueLock = new object();
+        private readonly AutoResetEvent _frameQueued = new AutoResetEvent(false);
+        private PendingFrame _pendingFrame;
+        private Thread _frameSenderThread;
+        private volatile bool _frameSenderRunning;
+
+        /// <summary>
+        /// 只保留最新一帧。网络或编码跟不上时，旧帧直接丢弃——
+        /// 远程桌面里过期画面没有价值，保住帧率比保住每一帧重要。
+        /// </summary>
+        private void EnqueueFrame(PendingFrame frame)
+        {
+            lock (_frameQueueLock)
+            {
+                _pendingFrame = frame;
+            }
+
+            _frameQueued.Set();
+        }
+
+        private void StartFrameSender()
+        {
+            _frameSenderRunning = true;
+            _frameSenderThread = new Thread(FrameSenderLoop)
+            {
+                IsBackground = true,
+                Name = "FrameSender"
+            };
+            _frameSenderThread.Start();
+        }
+
+        private void FrameSenderLoop()
+        {
+            while (_frameSenderRunning)
+            {
+                _frameQueued.WaitOne(100);
+
+                PendingFrame frame;
+                lock (_frameQueueLock)
+                {
+                    frame = _pendingFrame;
+                    _pendingFrame = null;
+                }
+
+                if (frame == null || !_frameSenderRunning)
+                    continue;
+
+                try
+                {
+                    foreach (var tile in frame.Tiles)
+                    {
+                        _server.Send(ProtocolFrame.CreateTile(
+                            tile.X, tile.Y, tile.Width, tile.Height, tile.JpegData));
+                    }
+
+                    _server.Send(new ProtocolFrame(FrameType.TileEnd, Array.Empty<byte>()));
+                }
+                catch (Exception ex)
+                {
+                    System.Diagnostics.Debug.WriteLine(
+                        $"[Server] Frame send failed: {ex.Message}");
+                }
+            }
+        }
+
+        private void StopFrameSender()
+        {
+            _frameSenderRunning = false;
+            _frameQueued.Set();
+
+            var thread = _frameSenderThread;
+            _frameSenderThread = null;
+            if (thread != null && thread.IsAlive)
+                thread.Join(500);
+
+            _frameQueued.Dispose();
+        }
+
+        #endregion
 
         private void OnFrameReceived(ProtocolFrame frame)
         {
@@ -800,6 +897,9 @@ namespace LocalRemoteDesktop
                 // 必须在关闭连接之前释放：断线时控制端已无法补发 KeyUp/MouseUp。
                 EndSessionState("被控端已停止");
                 AbortActiveFileTransfer(false, null);
+
+                // 先停发送线程再关连接，避免它往已关闭的流里写。
+                StopFrameSender();
                 if (_server != null)
                 {
                     _server.FrameReceived -= OnFrameReceived;

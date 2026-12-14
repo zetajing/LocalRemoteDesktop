@@ -319,6 +319,46 @@ namespace LocalRemoteDesktop.Network
             }
         }
 
+        /// <summary>
+        /// 尝试发送一帧，网络写入可能阻塞时返回 false 而不阻塞调用方。
+        /// 画面帧走这里：编码完成后不能被慢网络拖住，否则帧率会被带宽卡死。
+        /// </summary>
+        public bool TrySend(ProtocolFrame frame)
+        {
+            if (!Monitor.TryEnter(_sendLock))
+                return false;
+
+            try
+            {
+                Connection connection;
+                lock (_stateLock)
+                {
+                    if (!_running || _connection == null)
+                        return false;
+                    connection = _connection;
+                }
+
+                try
+                {
+                    var data = frame.Serialize();
+                    connection.Stream.Write(data, 0, data.Length);
+                    connection.Stream.Flush();
+                    return true;
+                }
+                catch (Exception ex)
+                {
+                    System.Diagnostics.Debug.WriteLine(
+                        $"[RemoteServer] Send failed: {ex.Message}");
+                    RemoveConnection(connection);
+                    return false;
+                }
+            }
+            finally
+            {
+                Monitor.Exit(_sendLock);
+            }
+        }
+
         public void Dispose()
         {
             TcpListener listener;

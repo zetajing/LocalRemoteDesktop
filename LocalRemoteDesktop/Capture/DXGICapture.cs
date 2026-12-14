@@ -15,6 +15,12 @@ namespace LocalRemoteDesktop.Capture
     /// </summary>
     public class DXGICapture : IDisposable
     {
+        /// <summary>
+        /// 等待新帧的超时。只影响静止桌面多久重试一次，不限制有变化时的帧率
+        /// （有新帧时 Acquire 会立即返回）。100ms 避免静止画面空转耗 CPU。
+        /// </summary>
+        private const int AcquireTimeoutMilliseconds = 100;
+
         private Device _device;
         private DeviceContext _context;
         private OutputDuplication _duplication;
@@ -156,7 +162,10 @@ namespace LocalRemoteDesktop.Capture
             try
             {
                 OutputDuplicateFrameInformation frameInfo;
-                Result result = _duplication.TryAcquireNextFrame(100, out frameInfo, out resource);
+                // 超时只影响「没变化时等多久」，取 16ms 对齐 60Hz 的一帧间隔：
+                // 太长会让静止后的第一次变化延迟出图，太短则空转浪费 CPU。
+                Result result = _duplication.TryAcquireNextFrame(
+                    AcquireTimeoutMilliseconds, out frameInfo, out resource);
 
                 if (result.Failure)
                 {
@@ -232,6 +241,13 @@ namespace LocalRemoteDesktop.Capture
                         }
 
                         dirtyRect = region;
+
+                        // 关键：像素已经拷到 CPU 缓冲区，立刻释放帧。
+                        // DXGI 要求 ReleaseFrame 之后才交付下一帧，而编码要花 10~15ms，
+                        // 把释放留到编码之后会让这段窗口内的 vsync 全部丢弃，帧率被压到一半。
+                        // 这里提前释放，由 ScreenCapture 不再重复释放。
+                        ReleaseFrameNoThrow();
+
                         return true;
                     }
                     finally
