@@ -159,14 +159,16 @@ namespace LocalRemoteDesktop.Capture
 
             Resource resource = null;
             bool acquiredThisCall = false;
+            var acquireWatch = System.Diagnostics.Stopwatch.StartNew();
 
             try
             {
                 OutputDuplicateFrameInformation frameInfo;
-                // 超时只影响「没变化时等多久」，取 16ms 对齐 60Hz 的一帧间隔：
-                // 太长会让静止后的第一次变化延迟出图，太短则空转浪费 CPU。
+                // 超时只影响静止桌面多久重试一次，不限制有变化时的帧率
+                // （有新帧时 Acquire 会立即返回）。100ms 避免静止画面空转耗 CPU。
                 Result result = _duplication.TryAcquireNextFrame(
                     AcquireTimeoutMilliseconds, out frameInfo, out resource);
+                acquireWatch.Stop();
 
                 if (result.Failure)
                 {
@@ -226,6 +228,8 @@ namespace LocalRemoteDesktop.Capture
                         int stride = Width * bpp;
                         int totalSize = stride * Height;
 
+                        var copyWatch = System.Diagnostics.Stopwatch.StartNew();
+
                         // 复用缓冲区：分辨率不变时只分配一次，避免每帧 8MB 的 GC 压力。
                         if (_pixelBuffer == null || _pixelBuffer.Length != totalSize)
                             _pixelBuffer = new byte[totalSize];
@@ -244,6 +248,11 @@ namespace LocalRemoteDesktop.Capture
                                 Marshal.Copy(srcRow, pixels, y * stride, stride);
                             }
                         }
+                        copyWatch.Stop();
+
+                        // 记录本帧各阶段耗时，仅诊断用。
+                        Utils.FrameDiagnostics.RecordAcquire(acquireWatch.ElapsedMilliseconds);
+                        Utils.FrameDiagnostics.RecordCopy(copyWatch.ElapsedMilliseconds);
 
                         dirtyRect = region;
 

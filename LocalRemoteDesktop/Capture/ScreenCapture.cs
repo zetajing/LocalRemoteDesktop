@@ -229,6 +229,8 @@ namespace LocalRemoteDesktop.Capture
             if (regionWidth <= 0 || regionHeight <= 0)
                 return Array.Empty<byte>();
 
+            var encodeWatch = System.Diagnostics.Stopwatch.StartNew();
+
             using (var bmp = new Bitmap(regionWidth, regionHeight,
                 System.Drawing.Imaging.PixelFormat.Format32bppArgb))
             {
@@ -255,7 +257,10 @@ namespace LocalRemoteDesktop.Capture
                     bmp.UnlockBits(bmpData);
                 }
 
-                return JpegEncode(bmp);
+                var jpeg = JpegEncode(bmp);
+                encodeWatch.Stop();
+                Utils.FrameDiagnostics.RecordEncode(encodeWatch.ElapsedMilliseconds);
+                return jpeg;
             }
         }
 

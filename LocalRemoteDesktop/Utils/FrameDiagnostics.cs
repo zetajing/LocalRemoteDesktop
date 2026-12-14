@@ -16,6 +16,30 @@ namespace LocalRemoteDesktop.Utils
         private static readonly object SyncRoot = new object();
         private static readonly List<long> CaptureSamples = new List<long>();
         private static readonly List<long> SendSamples = new List<long>();
+        private static readonly List<long> _acquireSamples = new List<long>();
+        private static readonly List<long> _copySamples = new List<long>();
+        private static readonly List<long> _encodeSamples = new List<long>();
+
+        /// <summary>记录 DXGI 取帧阶段耗时。</summary>
+        internal static void RecordAcquire(long ms)
+        {
+            lock (SyncRoot)
+                _acquireSamples.Add(ms);
+        }
+
+        /// <summary>记录 GPU→CPU 像素拷贝阶段耗时。</summary>
+        internal static void RecordCopy(long ms)
+        {
+            lock (SyncRoot)
+                _copySamples.Add(ms);
+        }
+
+        /// <summary>记录 JPEG 编码阶段耗时。</summary>
+        internal static void RecordEncode(long ms)
+        {
+            lock (SyncRoot)
+                _encodeSamples.Add(ms);
+        }
         private static long _windowStartTicks;
         private static int _frameCount;
         private static long _pixelBytes;
@@ -95,6 +119,14 @@ namespace LocalRemoteDesktop.Utils
                 $"中位={Percentile(SendSamples, 50)}ms  " +
                 $"P95={Percentile(SendSamples, 95)}ms  最大={Max(SendSamples)}ms");
 
+            if (_acquireSamples.Count > 0)
+            {
+                builder.AppendLine(
+                    $"  阶段分解(中位): DXGI取帧={Percentile(_acquireSamples, 50)}ms  " +
+                    $"CPU拷贝={Percentile(_copySamples, 50)}ms  " +
+                    $"JPEG编码={Percentile(_encodeSamples, 50)}ms");
+            }
+
             if (_pixelBytes > 0)
             {
                 var ratio = _jpegBytes * 100.0 / _pixelBytes;
@@ -119,6 +151,9 @@ namespace LocalRemoteDesktop.Utils
         {
             CaptureSamples.Clear();
             SendSamples.Clear();
+            _acquireSamples.Clear();
+            _copySamples.Clear();
+            _encodeSamples.Clear();
             _windowStartTicks = System.Diagnostics.Stopwatch.GetTimestamp();
             _frameCount = 0;
             _pixelBytes = 0;
