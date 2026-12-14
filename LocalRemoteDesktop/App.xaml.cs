@@ -16,6 +16,7 @@ namespace LocalRemoteDesktop
         private ServerRunner _serverRunner;
         private System.Windows.Forms.NotifyIcon _trayIcon;
         private System.Windows.Forms.ContextMenuStrip _trayMenu;
+        private SingleInstanceGuard _instanceGuard;
         private int _jpegQuality = ScreenCapture.DefaultJpegQuality;
 
         protected override void OnStartup(StartupEventArgs e)
@@ -24,6 +25,20 @@ namespace LocalRemoteDesktop
 
             var args = e.Args ?? new string[0];
             bool autoStart = args.Contains("--autostart", StringComparer.OrdinalIgnoreCase);
+
+            // 单实例：已有实例时直接退出，避免去抢已被占用的监听端口。
+            _instanceGuard = new SingleInstanceGuard();
+            if (!_instanceGuard.TryAcquire())
+            {
+                MessageBox.Show(
+                    "LocalRemoteDesktop 已经在运行了，请查看任务栏右下角的托盘图标。",
+                    "已经运行",
+                    MessageBoxButton.OK,
+                    MessageBoxImage.Information);
+                _instanceGuard = null;
+                Shutdown();
+                return;
+            }
 
             // 全局未处理异常捕获
             DispatcherUnhandledException += (s, args2) =>
@@ -41,7 +56,26 @@ namespace LocalRemoteDesktop
 
             // 自动启动被控端（后台监听，局域网明文直连）
             _serverRunner = new ServerRunner();
-            _serverRunner.Start(DefaultPort, _jpegQuality);
+            try
+            {
+                _serverRunner.Start(DefaultPort, _jpegQuality);
+            }
+            catch (Exception ex)
+            {
+                // 端口被占用等启动失败必须明确告知，而不是抛到全局处理器变成「未知错误」。
+                MessageBox.Show(
+                    $"启动监听失败：{ex.Message}\n\n" +
+                    $"可以在命令行用 netstat -ano | findstr :{DefaultPort} 查出占用端口的进程。",
+                    "启动失败",
+                    MessageBoxButton.OK,
+                    MessageBoxImage.Error);
+                _serverRunner.Dispose();
+                _serverRunner = null;
+                _instanceGuard?.Dispose();
+                _instanceGuard = null;
+                Shutdown();
+                return;
+            }
 
             // 生成动态图标
             GenerateIcon();
@@ -292,6 +326,8 @@ namespace LocalRemoteDesktop
         {
             _serverRunner?.Dispose();
             _trayIcon?.Dispose();
+            _instanceGuard?.Dispose();
+            _instanceGuard = null;
         }
     }
 }

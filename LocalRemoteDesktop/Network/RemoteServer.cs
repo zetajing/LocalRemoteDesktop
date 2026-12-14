@@ -83,7 +83,17 @@ namespace LocalRemoteDesktop.Network
             try
             {
                 listener = new TcpListener(IPAddress.Any, port);
-                listener.Start();
+                try
+                {
+                    listener.Start();
+                }
+                catch (SocketException ex) when (ex.SocketErrorCode == SocketError.AddressAlreadyInUse)
+                {
+                    // 端口被别的程序（或本程序的另一个实例）占用。
+                    // 直接抛原始 socket 异常时上层只会看到「套接字地址重复」，看不懂。
+                    throw new InvalidOperationException(
+                        $"端口 {port} 已被占用，可能已经有一个 LocalRemoteDesktop 在运行。", ex);
+                }
 
                 lock (_stateLock)
                 {
