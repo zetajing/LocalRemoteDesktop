@@ -71,6 +71,9 @@ namespace LocalRemoteDesktop
         /// <summary>当前 JPEG 质量。</summary>
         public int JpegQuality => _capture?.JpegQuality ?? ScreenCapture.DefaultJpegQuality;
 
+        /// <summary>当前连进来的控制端地址；没有连接时为 null。</summary>
+        public string CurrentClientAddress => _server?.CurrentClientAddress;
+
         /// <summary>
         /// 新会话已建立：建立本会话的输入记账表，并要求下一次捕获立即产出完整首帧。
         /// 在 RemoteServer 启动接收线程之前同步调用。

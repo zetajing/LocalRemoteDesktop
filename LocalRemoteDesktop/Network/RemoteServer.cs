@@ -74,6 +74,30 @@ namespace LocalRemoteDesktop.Network
             }
         }
 
+        /// <summary>当前控制端的远端地址；没有连接时为 null。</summary>
+        public string CurrentClientAddress
+        {
+            get
+            {
+                lock (_stateLock)
+                {
+                    if (!_running || _connection == null)
+                        return null;
+
+                    try
+                    {
+                        return _connection.Client?.Client?.RemoteEndPoint?.ToString();
+                    }
+                    catch (Exception ex)
+                    {
+                        System.Diagnostics.Debug.WriteLine(
+                            $"[RemoteServer] Read remote endpoint failed: {ex.Message}");
+                        return null;
+                    }
+                }
+            }
+        }
+
         public void Start(int port)
         {
             if (port < 1 || port > 65535)
