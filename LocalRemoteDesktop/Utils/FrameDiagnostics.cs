@@ -21,8 +21,9 @@ namespace LocalRemoteDesktop.Utils
         private static long _pixelBytes;
         private static long _jpegBytes;
 
-        private static string LogPath => Path.Combine(
-            Path.GetTempPath(), "LocalRemoteDesktop-frames.log");
+        /// <summary>日志放在 exe 所在目录，便于现场直接找到，也不写进 C 盘用户目录。</summary>
+        private static readonly string LogPath = Path.Combine(
+            AppDomain.CurrentDomain.BaseDirectory, "frames.log");
 
         /// <summary>记录一帧的耗时。tiles 用于统计变化面积和压缩后的体积。</summary>
         internal static void Record(
