@@ -36,7 +36,6 @@ namespace LocalRemoteDesktop.Capture
         private bool _disposed;
 
         private DXGICapture _dxgiCapture;
-        private byte[] _previousFrame; // 用于变化检测的缓存
         private bool _firstFrame = true;
         private DateTime _nextDxgiRetryUtc = DateTime.MinValue;
         private static readonly TimeSpan DxgiRetryDelay = TimeSpan.FromSeconds(5);
@@ -57,7 +56,6 @@ namespace LocalRemoteDesktop.Capture
             lock (_captureLock)
             {
                 _firstFrame = true;
-                _previousFrame = null;
                 SizeChanged = true;
             }
         }
@@ -116,7 +114,6 @@ namespace LocalRemoteDesktop.Capture
                 _monitorIndex = index;
                 _dxgiCapture?.Dispose();
                 _dxgiCapture = null;
-                _previousFrame = null;
                 _firstFrame = true;
                 _nextDxgiRetryUtc = DateTime.MinValue;
             }
@@ -172,44 +169,45 @@ namespace LocalRemoteDesktop.Capture
                     if (width <= 0 || height <= 0)
                         return result;
 
-                    // 3. 分辨率变化或首次：发送全帧 ScreenInfo
+                    // DXGI 已经用脏矩形判定了变化范围，不需要再做全屏像素采样。
+                    // 首帧、分辨率变化、脏矩形不可用（空）三种情况按全帧编码。
                     var isFullFrame = _firstFrame || sizeChanged ||
                         dirtyRect.Right <= dirtyRect.Left || dirtyRect.Bottom <= dirtyRect.Top;
 
                     if (sizeChanged || _firstFrame)
-                    {
                         SizeChanged = true;
-                        _previousFrame = null;
-                    }
 
-                    // 4. 整帧模式仍做像素比较，避免「有帧但内容没变」的无效编码；
-                    //    脏矩形模式直接信 DXGI 的判定，省掉整屏抽样比较。
-                    bool hasChanges = isFullFrame
-                        ? DetectChangesOrFirst(pixels, width, height)
-                        : true;
-
-                    if (hasChanges)
+                    if (isFullFrame)
                     {
-                        var region = isFullFrame
-                            ? new SharpDX.Mathematics.Interop.RawRectangle { Left = 0, Top = 0, Right = width, Bottom = height }
-                            : dirtyRect;
+                        var region = new SharpDX.Mathematics.Interop.RawRectangle
+                        {
+                            Left = 0, Top = 0, Right = width, Bottom = height
+                        };
 
                         byte[] jpeg = EncodeJpeg(pixels, width, height, region);
                         result.Add(new TileInfo
                         {
-                            X = region.Left,
-                            Y = region.Top,
-                            Width = region.Right - region.Left,
-                            Height = region.Bottom - region.Top,
+                            X = 0,
+                            Y = 0,
+                            Width = width,
+                            Height = height,
                             JpegData = jpeg
                         });
-
-                        // 只在整帧时更新比较基准：脏矩形模式下未变化区域的像素可能是旧的。
-                        if (isFullFrame)
-                            _previousFrame = pixels;
-
-                        _firstFrame = false;
                     }
+                    else
+                    {
+                        byte[] jpeg = EncodeJpeg(pixels, width, height, dirtyRect);
+                        result.Add(new TileInfo
+                        {
+                            X = dirtyRect.Left,
+                            Y = dirtyRect.Top,
+                            Width = dirtyRect.Right - dirtyRect.Left,
+                            Height = dirtyRect.Bottom - dirtyRect.Top,
+                            JpegData = jpeg
+                        });
+                    }
+
+                    _firstFrame = false;
                 }
                 finally
                 {
@@ -218,46 +216,6 @@ namespace LocalRemoteDesktop.Capture
             }
 
             return result;
-        }
-
-        /// <summary>首帧或尺寸变化一律编码；否则按采样比较判断是否真的有变化。</summary>
-        private bool DetectChangesOrFirst(byte[] pixels, int width, int height)
-        {
-            if (_firstFrame || _previousFrame == null)
-                return true;
-
-            return DetectChanges(pixels, _previousFrame, width, height);
-        }
-
-        /// <summary>像素级变化检测（隔行采样，50μs 级快速检测）</summary>
-        private bool DetectChanges(byte[] current, byte[] previous, int w, int h)
-        {
-            if (current == null || previous == null || current.Length != previous.Length)
-                return true;
-
-            // 采样步长：水平 8px，垂直 4px
-            int stride = w * 4;
-            int sampleStepX = 8;
-            int sampleStepY = 4;
-
-            // 高分辨率下采样约 2% 的像素，50μs 级检测
-            for (int y = 0; y < h; y += sampleStepY)
-            {
-                int rowStart = y * stride;
-                for (int x = 0; x < w; x += sampleStepX)
-                {
-                    int idx = rowStart + x * 4;
-                    // 比较 BGRA 值
-                    if (current[idx] != previous[idx] ||
-                        current[idx + 1] != previous[idx + 1] ||
-                        current[idx + 2] != previous[idx + 2])
-                    {
-                        return true;
-                    }
-                }
-            }
-
-            return false;
         }
 
         /// <summary>
@@ -388,7 +346,6 @@ namespace LocalRemoteDesktop.Capture
                 _dxgiCapture = null;
                 _reusableStream?.Dispose();
                 _reusableStream = null;
-                _previousFrame = null;
             }
         }
     }

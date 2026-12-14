@@ -18,18 +18,14 @@ namespace LocalRemoteDesktop
     /// </summary>
     public class ServerRunner : IDisposable
     {
-        /// <summary>
-        /// 下一帧的最短间隔。0 表示编码完立即取下一帧；静止桌面由 DXGI 的等待阻塞，
-        /// 不会空转。满屏动画时由 vsync 自然限速。
-        /// </summary>
-        private const int NextFrameDelayMilliseconds = 0;
+        /// <summary>没有连接时的空转间隔，避免无谓占用 CPU。</summary>
+        private const int IdleDelayMilliseconds = 50;
 
         private RemoteServer _server;
         private ScreenCapture _capture;
-        private Timer _sendTimer;
+        private Thread _captureThread;
         private int _clipboardPollInProgress;
         private volatile bool _running;
-        private volatile bool _isSending;
         private bool _screenInfoSent; // 是否已发送分辨率信息，分辨率变化后重置
         private readonly object _disposeLock = new object();
         private bool _disposed;
@@ -49,8 +45,14 @@ namespace LocalRemoteDesktop
             _server.SessionStarted += OnSessionStarted;
             _server.Start(port);
 
-            // 首次立即触发，之后每帧完成后才安排下一帧（绝不重叠）
-            _sendTimer = new Timer(SendScreenFrame, null, 0, Timeout.Infinite);
+            // 专用采集线程：编码完立刻采下一帧，没有 Timer 的调度开销。
+            // 之前用 Timer.Change(0) 每帧要多花几十毫秒排队，帧率被压掉一半以上。
+            _captureThread = new Thread(CaptureLoop)
+            {
+                IsBackground = true,
+                Name = "ScreenCaptureLoop"
+            };
+            _captureThread.Start();
 
             // 发送与采集解耦：网络慢时丢旧帧，不拖住编码线程。
             StartFrameSender();
@@ -87,36 +89,31 @@ namespace LocalRemoteDesktop
             BeginSession(permissions);
         }
 
-        private void SendScreenFrame(object state)
+        /// <summary>
+        /// 采集循环。编码完立刻进入下一轮，静止桌面由 Acquire 阻塞等待，
+        /// 满屏动画由 vsync 限速。没有连接时降频空转。
+        /// </summary>
+        private void CaptureLoop()
         {
-            try
+            while (_running)
             {
-                if (!_running)
-                    return;
-
-                if (!_server.IsConnected)
-                {
-                    // 断线后既不能留下按下的键鼠，也不能留下半截的接收文件。
-                    EndSessionState(null);
-                    AbortActiveFileTransfer(false, null);
-                    ScheduleNextFrame();
-                    return;
-                }
-
-                if (_isSending) return;
-                _isSending = true;
-
                 try
                 {
+                    if (!_server.IsConnected)
+                    {
+                        // 断线后既不能留下按下的键鼠，也不能留下半截的接收文件。
+                        EndSessionState(null);
+                        AbortActiveFileTransfer(false, null);
+                        Thread.Sleep(IdleDelayMilliseconds);
+                        continue;
+                    }
+
                     var captureWatch = System.Diagnostics.Stopwatch.StartNew();
                     var tiles = _capture.CaptureChangedTiles();
                     captureWatch.Stop();
 
                     if (tiles.Count == 0)
-                    {
-                        // 无变化，继续下一帧（DXGI 已同步 vsync）
-                        return;
-                    }
+                        continue; // 无变化，立刻再取（Acquire 内已阻塞等待）
 
                     // 分辨率是否变了？发送 ScreenInfo
                     if (_capture.SizeChanged || !_screenInfoSent)
@@ -131,36 +128,20 @@ namespace LocalRemoteDesktop
                     }
 
                     // 画面帧只入队，不在这里等网络写完：
-                    // 发送慢时丢旧帧保新帧，编码线程可以继续采下一帧。
+                    // 发送慢时丢旧帧保新帧，采集线程可以继续采下一帧。
                     var sendWatch = System.Diagnostics.Stopwatch.StartNew();
-                    var frame = new PendingFrame(tiles);
-                    EnqueueFrame(frame);
+                    EnqueueFrame(new PendingFrame(tiles));
                     sendWatch.Stop();
 
-                    FrameDiagnostics.Record(captureWatch.ElapsedMilliseconds, sendWatch.ElapsedMilliseconds, tiles);
+                    FrameDiagnostics.Record(
+                        captureWatch.ElapsedMilliseconds, sendWatch.ElapsedMilliseconds, tiles);
                 }
-                finally
+                catch (Exception ex)
                 {
-                    _isSending = false;
-                    if (_running)
-                        ScheduleNextFrame();
+                    System.Diagnostics.Debug.WriteLine(
+                        $"[Server] Capture loop error: {ex.Message}");
+                    Thread.Sleep(IdleDelayMilliseconds);
                 }
-            }
-            catch
-            {
-                // 任何未预期异常也被吞掉，绝不崩溃
-            }
-        }
-
-        /// <summary>
-        /// 安排下一帧。DXGI 本身按 vsync 交付帧，这里不再叠加固定延时：
-        /// 编码完成立即取下一帧，静止桌面会在 TryAcquireNextFrame 里等到新变化。
-        /// </summary>
-        private void ScheduleNextFrame()
-        {
-            lock (_disposeLock)
-            {
-                _sendTimer?.Change(NextFrameDelayMilliseconds, Timeout.Infinite);
             }
         }
 
@@ -886,9 +867,14 @@ namespace LocalRemoteDesktop
                 _disposed = true;
                 _running = false;
 
-                var t = _sendTimer;
-                _sendTimer = null;
-                t?.Dispose();
+                // 采集线程可能阻塞在 Acquire（最多 100ms），等它退出再释放 DXGI 资源。
+                var captureThread = _captureThread;
+                _captureThread = null;
+                if (captureThread != null && captureThread.IsAlive &&
+                    !ReferenceEquals(Thread.CurrentThread, captureThread))
+                {
+                    captureThread.Join(500);
+                }
 
                 var clipboardTimer = _clipboardTimer;
                 _clipboardTimer = null;

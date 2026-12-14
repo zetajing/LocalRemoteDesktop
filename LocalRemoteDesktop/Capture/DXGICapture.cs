@@ -25,6 +25,7 @@ namespace LocalRemoteDesktop.Capture
         private DeviceContext _context;
         private OutputDuplication _duplication;
         private Texture2D _stagingTex;
+        private byte[] _pixelBuffer; // 复用的像素缓冲区，避免每帧分配 8MB
         private int _adapterOutputIndex = -1;
         private bool _frameAcquired;
         private bool _disposed;
@@ -225,7 +226,11 @@ namespace LocalRemoteDesktop.Capture
                         int stride = Width * bpp;
                         int totalSize = stride * Height;
 
-                        pixels = new byte[totalSize];
+                        // 复用缓冲区：分辨率不变时只分配一次，避免每帧 8MB 的 GC 压力。
+                        if (_pixelBuffer == null || _pixelBuffer.Length != totalSize)
+                            _pixelBuffer = new byte[totalSize];
+
+                        pixels = _pixelBuffer;
 
                         if (rowPitch == stride)
                         {
