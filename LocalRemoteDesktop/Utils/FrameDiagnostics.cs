@@ -49,6 +49,13 @@ namespace LocalRemoteDesktop.Utils
         private static readonly string LogPath = Path.Combine(
             AppDomain.CurrentDomain.BaseDirectory, "frames.log");
 
+        /// <summary>只在创建采集资源时记录，便于区分浮点 HDR 与普通 BGRA 画面。</summary>
+        internal static void RecordCaptureMode(string message)
+        {
+            lock (SyncRoot)
+                AppendLog($"{DateTime.Now:yyyy-MM-dd HH:mm:ss}  {message}{Environment.NewLine}");
+        }
+
         /// <summary>记录一帧的耗时。tiles 用于统计变化面积和压缩后的体积。</summary>
         internal static void Record(
             long captureMs,
@@ -136,9 +143,14 @@ namespace LocalRemoteDesktop.Utils
                     $"带宽≈{_jpegBytes / 1024.0 / seconds:F0}KB/s");
             }
 
+            AppendLog(builder.ToString());
+        }
+
+        private static void AppendLog(string message)
+        {
             try
             {
-                File.AppendAllText(LogPath, builder.ToString(), new UTF8Encoding(false));
+                File.AppendAllText(LogPath, message, new UTF8Encoding(false));
             }
             catch (Exception ex)
             {

@@ -40,6 +40,7 @@ namespace LocalRemoteDesktop
         private System.Windows.Media.Imaging.WriteableBitmap _canvas;
         private int _isDecodingFrame;
         private volatile bool _hasReceivedFrame;
+        private int _hasReportedFrameError;
 
         public ClientWindow(string host, int port)
         {
@@ -165,7 +166,10 @@ namespace LocalRemoteDesktop
                     _isConnected = true;
                     Dispatcher.Invoke(() =>
                     {
-                        // 画面到达前先提示正在接收，避免误以为已经出图。
+                        // 接收线程可能已经显示了首帧或报告了解码错误。
+                        if (_hasReceivedFrame || Volatile.Read(ref _hasReportedFrameError) != 0)
+                            return;
+
                         StatusText.Text = "已连接 — 正在接收画面";
                         StatusText.Visibility = Visibility.Visible;
                     });
@@ -200,7 +204,7 @@ namespace LocalRemoteDesktop
 
         private void OnFrameReceived(ProtocolFrame frame)
         {
-            // 带宽统计包含所有入站帧，画面帧率单独统计（见 DisplayImage）。
+            // 带宽统计包含所有入站帧，画面帧率只计成功写入画布的帧。
             _bytesReceived += frame.Payload?.Length ?? 0;
 
             switch (frame.Type)
@@ -268,37 +272,58 @@ namespace LocalRemoteDesktop
         }
 
         /// <summary>
-        /// 画面区域：后台解码，界面线程只负责合成。解码期间到达的新区域覆盖旧的，
-        /// 保证显示的一定是最新内容，同时不会在网络线程上解码 JPEG。
+        /// 旧被控端直接发送整屏 JPEG，新版在 JPEG 前加了 8 字节的区域坐标和尺寸。
+        /// 两者共用 TileImage 类型，不能无条件剥掉前 8 字节。
         /// </summary>
-        private void DisplayImage(ProtocolFrame frame)
+        private void HandleTileImage(ProtocolFrame frame)
         {
             if (_isClosing)
                 return;
 
-            int x, y, width, height;
-            byte[] jpeg;
-            try
+            var payload = frame.Payload;
+            TileFrame pending;
+            if (HasJpegHeader(payload, 0))
             {
-                (x, y, width, height, jpeg) = ProtocolFrame.ParseTile(frame.Payload);
+                pending = new TileFrame(0, 0, payload);
             }
-            catch (Exception ex)
+            else if (HasJpegHeader(payload, ProtocolFrame.TileHeaderSize))
             {
-                // 负载长度不足 8 字节时 ParseTile 会越界，这里按坏帧丢弃。
-                System.Diagnostics.Debug.WriteLine($"[Client] Bad tile payload: {ex.Message}");
-                return;
-            }
+                var tile = ProtocolFrame.ParseTile(payload);
+                if (tile.w <= 0 || tile.h <= 0)
+                {
+                    ReportFirstFrameError("画面区域尺寸无效");
+                    return;
+                }
 
-            if (width <= 0 || height <= 0 || jpeg.Length == 0)
+                pending = new TileFrame(tile.x, tile.y, tile.jpeg);
+            }
+            else
+            {
+                ReportFirstFrameError("无法识别画面格式，请检查两端版本");
                 return;
+            }
 
             lock (_pendingFrameLock)
-                _pendingFrame = new TileFrame(x, y, jpeg);
+                _pendingFrame = pending;
 
             if (Interlocked.Exchange(ref _isDecodingFrame, 1) == 1)
                 return; // 已有解码线程在跑，它会把最新区域显示出来
 
             ThreadPool.QueueUserWorkItem(_ => DecodePendingFrames());
+        }
+
+        private static bool HasJpegHeader(byte[] payload, int offset)
+        {
+            // JPEG 以 SOI (FF D8) 开始，后面紧跟下一个标记的 FF。
+            return payload != null && payload.Length >= offset + 3 &&
+                payload[offset] == 0xFF && payload[offset + 1] == 0xD8 && payload[offset + 2] == 0xFF;
+        }
+
+        private void ReportFirstFrameError(string message)
+        {
+            // 连续坏帧只提示一次，仍继续接收，首张有效画面会自动隐藏提示。
+            if (!_hasReceivedFrame && Interlocked.Exchange(ref _hasReportedFrameError, 1) == 0)
+                PostStatus(message);
         }
 
         private void DecodePendingFrames()
@@ -320,6 +345,8 @@ namespace LocalRemoteDesktop
                     var bitmap = DecodeJpeg(pending.Jpeg);
                     if (bitmap != null)
                         ShowDecodedFrame(new TileFrame(pending.X, pending.Y, bitmap));
+                    else
+                        ReportFirstFrameError("画面解码失败，正在等待下一帧");
                 }
             }
             finally
@@ -368,7 +395,13 @@ namespace LocalRemoteDesktop
                         ms,
                         System.Windows.Media.Imaging.BitmapCreateOptions.None,
                         System.Windows.Media.Imaging.BitmapCacheOption.OnLoad);
-                    var bitmap = decoder.Frames[0];
+                    // CopyPixels 只复制字节，不转换格式。灰度等 JPEG 也要与画布的 Bgr32 一致。
+                    System.Windows.Media.Imaging.BitmapSource bitmap = decoder.Frames[0];
+                    if (bitmap.Format != System.Windows.Media.PixelFormats.Bgr32)
+                    {
+                        bitmap = new System.Windows.Media.Imaging.FormatConvertedBitmap(
+                            bitmap, System.Windows.Media.PixelFormats.Bgr32, null, 0);
+                    }
                     bitmap.Freeze();
                     return bitmap;
                 }
@@ -401,7 +434,7 @@ namespace LocalRemoteDesktop
                     if (canvas == null)
                         return;
 
-                    // WriteableBitmap.WritePixels 只接受数组，先把解码结果拷成 Bgr32 像素。
+                    // 解码线程已统一为 Bgr32，每个像素占 4 字节。
                     var stride = bitmap.PixelWidth * 4;
                     var pixels = new byte[stride * bitmap.PixelHeight];
                     bitmap.CopyPixels(pixels, stride, 0);
@@ -505,7 +538,7 @@ namespace LocalRemoteDesktop
             }
         }
 
-        #region 全帧 JPEG 画面（DXGI + 全帧编码）
+        #region 屏幕信息和帧结束标记
 
         private void HandleScreenInfo(ProtocolFrame frame)
         {
@@ -518,15 +551,9 @@ namespace LocalRemoteDesktop
             _remoteHeight = h;
         }
 
-        private void HandleTileImage(ProtocolFrame frame)
-        {
-            // 全帧 JPEG 数据：直接显示
-            DisplayImage(frame);
-        }
-
         private void HandleTileEnd()
         {
-            // 全帧模式下无需额外操作
+            // 每个区域解码后直接合成，无需等待结束标记。
         }
 
         #endregion

@@ -2,6 +2,7 @@
         xmlns="http://schemas.microsoft.com/winfx/2006/xaml/presentation"
         xmlns:x="http://schemas.microsoft.com/winfx/2006/xaml"
         Title="远程桌面控制"
+        Background="#161B22"
         WindowStyle="None"
         ResizeMode="CanResize"
         WindowStartupLocation="Manual"
@@ -58,6 +59,7 @@
         <!-- 连接状态 -->
         <TextBlock x:Name="StatusText"
                    Text="正在连接..."
+                   Background="#CC161B22" Padding="12,6"
                    Foreground="White" FontSize="18"
                    VerticalAlignment="Center" HorizontalAlignment="Center"
                    Panel.ZIndex="10"/>

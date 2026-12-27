@@ -25,6 +25,7 @@ namespace LocalRemoteDesktop.Capture
         private DeviceContext _context;
         private OutputDuplication _duplication;
         private Texture2D _stagingTex;
+        private HdrConverter _hdrConverter;
         private byte[] _pixelBuffer; // 复用的像素缓冲区，避免每帧分配 8MB
         private int _adapterOutputIndex = -1;
         private bool _frameAcquired;
@@ -81,7 +82,38 @@ namespace LocalRemoteDesktop.Capture
             using (var output = adapter.GetOutput(_adapterOutputIndex))
             using (var output1 = output.QueryInterface<Output1>())
             {
-                _duplication = output1.DuplicateOutput(_device);
+                if (!TryCreateHdrDuplication(output))
+                    _duplication = output1.DuplicateOutput(_device);
+            }
+        }
+
+        private bool TryCreateHdrDuplication(Output output)
+        {
+            // 10 位输出也可能是 SDR，必须按实际色彩空间判断。旧系统没有 Output6。
+            using (var output6 = output.QueryInterfaceOrNull<Output6>())
+            {
+                if (output6 == null)
+                    return false;
+
+                var description = output6.Description1;
+                if (description.ColorSpace != ColorSpaceType.RgbFullG2084NoneP2020)
+                    return false;
+
+                var formats = new[] { Format.R16G16B16A16_Float, Format.B8G8R8A8_UNorm };
+                try
+                {
+                    _duplication = output6.DuplicateOutput1(_device, 0, formats.Length, formats);
+                }
+                catch (SharpDXException ex)
+                {
+                    Utils.FrameDiagnostics.RecordCaptureMode($"HDR 浮点采集不可用，回退 BGRA，错误码 {ex.ResultCode}");
+                    return false;
+                }
+
+                double whiteScale = DisplayWhiteLevel.GetWhiteScale(description.DeviceName);
+                _hdrConverter = new HdrConverter(whiteScale);
+                Utils.FrameDiagnostics.RecordCaptureMode($"HDR 显示器，SDR 白色亮度 {whiteScale * 80:F1} 尼特");
+                return true;
             }
         }
 
@@ -196,13 +228,15 @@ namespace LocalRemoteDesktop.Capture
 
                     if (_stagingTex == null ||
                         _stagingTex.Description.Width != desc.Width ||
-                        _stagingTex.Description.Height != desc.Height)
+                        _stagingTex.Description.Height != desc.Height ||
+                        _stagingTex.Description.Format != desc.Format)
                     {
                         _stagingTex?.Dispose();
-                        _stagingTex = CreateStagingTexture(desc.Width, desc.Height);
+                        _stagingTex = CreateStagingTexture(desc.Width, desc.Height, desc.Format);
                         Width = desc.Width;
                         Height = desc.Height;
                         sizeChanged = true;
+                        Utils.FrameDiagnostics.RecordCaptureMode($"DXGI {Width}x{Height}，像素格式 {desc.Format}");
                     }
 
                     var region = ComputeDirtyRegion(frameInfo, desc.Width, desc.Height);
@@ -236,7 +270,17 @@ namespace LocalRemoteDesktop.Capture
 
                         pixels = _pixelBuffer;
 
-                        if (rowPitch == stride)
+                        if (desc.Format == Format.R16G16B16A16_Float)
+                        {
+                            // 只转换本次更新的区域，其他位置复用上一帧转换后的 BGRA。
+                            if (isFullFrame)
+                                _hdrConverter.CopyToBgra(mapSource.DataPointer, rowPitch, pixels, Width,
+                                    0, 0, Width, Height);
+                            else
+                                _hdrConverter.CopyToBgra(mapSource.DataPointer, rowPitch, pixels, Width,
+                                    region.Left, region.Top, region.Right, region.Bottom);
+                        }
+                        else if (rowPitch == stride)
                         {
                             Marshal.Copy(mapSource.DataPointer, pixels, 0, totalSize);
                         }
@@ -427,7 +471,7 @@ namespace LocalRemoteDesktop.Capture
             }
         }
 
-        private Texture2D CreateStagingTexture(int width, int height)
+        private Texture2D CreateStagingTexture(int width, int height, Format format)
         {
             var desc = new Texture2DDescription
             {
@@ -435,7 +479,7 @@ namespace LocalRemoteDesktop.Capture
                 Height = height,
                 MipLevels = 1,
                 ArraySize = 1,
-                Format = SharpDX.DXGI.Format.B8G8R8A8_UNorm,
+                Format = format,
                 SampleDescription = new SharpDX.DXGI.SampleDescription(1, 0),
                 Usage = ResourceUsage.Staging,
                 BindFlags = BindFlags.None,
@@ -461,6 +505,7 @@ namespace LocalRemoteDesktop.Capture
 
             _stagingTex?.Dispose();
             _stagingTex = null;
+            _hdrConverter = null;
             _duplication?.Dispose();
             _duplication = null;
             _context?.Dispose();

@@ -12,6 +12,9 @@ namespace LocalRemoteDesktop.Models
         /// <summary>最大单帧负载 (10 MB)</summary>
         public const int MaxPayloadSize = 10 * 1024 * 1024;
 
+        // 区域坐标 X、Y 和宽高各占 2 字节。旧版整屏 JPEG 没有这段头。
+        internal const int TileHeaderSize = 8;
+
         public FrameType Type { get; set; }
         public byte[] Payload { get; set; } = Array.Empty<byte>();
 
@@ -124,12 +127,12 @@ namespace LocalRemoteDesktop.Models
         /// <summary>构造 Tile 帧 — payload: [2byte X][2byte Y][2byte W][2byte H][JPEG]</summary>
         public static ProtocolFrame CreateTile(int x, int y, int w, int h, byte[] jpeg)
         {
-            var data = new byte[8 + jpeg.Length];
+            var data = new byte[TileHeaderSize + jpeg.Length];
             Buffer.BlockCopy(BitConverter.GetBytes((ushort)x), 0, data, 0, 2);
             Buffer.BlockCopy(BitConverter.GetBytes((ushort)y), 0, data, 2, 2);
             Buffer.BlockCopy(BitConverter.GetBytes((ushort)w), 0, data, 4, 2);
             Buffer.BlockCopy(BitConverter.GetBytes((ushort)h), 0, data, 6, 2);
-            Buffer.BlockCopy(jpeg, 0, data, 8, jpeg.Length);
+            Buffer.BlockCopy(jpeg, 0, data, TileHeaderSize, jpeg.Length);
             return new ProtocolFrame(FrameType.TileImage, data);
         }
 
@@ -140,8 +143,8 @@ namespace LocalRemoteDesktop.Models
             int y = BitConverter.ToUInt16(payload, 2);
             int w = BitConverter.ToUInt16(payload, 4);
             int h = BitConverter.ToUInt16(payload, 6);
-            var jpeg = new byte[payload.Length - 8];
-            Buffer.BlockCopy(payload, 8, jpeg, 0, jpeg.Length);
+            var jpeg = new byte[payload.Length - TileHeaderSize];
+            Buffer.BlockCopy(payload, TileHeaderSize, jpeg, 0, jpeg.Length);
             return (x, y, w, h, jpeg);
         }
 
