@@ -314,6 +314,9 @@ internal static partial class SessionTests
         var listener = new TcpListener(IPAddress.Loopback, 0);
         try
         {
+            TestHdr();
+            if (args.Length > 2 && bool.Parse(args[2]))
+                return 0;
             listener.Start();
             int port = ((IPEndPoint)listener.LocalEndpoint).Port;
             TestCanvas();

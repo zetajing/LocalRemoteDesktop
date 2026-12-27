@@ -203,7 +203,7 @@ namespace LocalRemoteDesktop.Utils
                 _encodeSamples.Sort();
                 builder.AppendLine(
                     $"  阶段分解(中位): DXGI取帧={Percentile(_acquireSamples, 50)}ms  " +
-                    $"CPU拷贝={Percentile(_copySamples, 50)}ms  " +
+                    $"转换及读回={Percentile(_copySamples, 50)}ms  " +
                     $"JPEG编码={Percentile(_encodeSamples, 50)}ms");
             }
 

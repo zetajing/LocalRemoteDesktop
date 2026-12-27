@@ -27,6 +27,13 @@ namespace LocalRemoteDesktop.Capture
         private OutputDuplication _duplication;
         private Texture2D _stagingTex;
         private HdrConverter _hdrConverter;
+        private HdrGpuConverter _gpu;
+        private DisplayWhiteLevel _display;
+        private Format _sourceFormat;
+        private bool _refreshColor;
+        private bool _disableGpu;
+        private bool _legacy;
+        private bool _hasDesktop;
         private string _deviceName;
         private byte[] _pixelBuffer; // 复用的像素缓冲区，避免每帧分配 8MB
         private int _adapterOutputIndex = -1;
@@ -89,7 +96,9 @@ namespace LocalRemoteDesktop.Capture
             using (var output = adapter.GetOutput(_adapterOutputIndex))
             using (var output1 = output.QueryInterface<Output1>())
             {
-                if (!TryCreateFloatDuplication(output))
+                _deviceName = output.Description.DeviceName;
+                _display = new DisplayWhiteLevel();
+                if (_legacy || !TryCreateFloatDuplication(output))
                     _duplication = output1.DuplicateOutput(_device);
             }
         }
@@ -114,7 +123,6 @@ namespace LocalRemoteDesktop.Capture
                     return false;
                 }
 
-                _deviceName = output.Description.DeviceName;
                 return true;
             }
         }
@@ -200,10 +208,26 @@ namespace LocalRemoteDesktop.Capture
 
             Resource resource = null;
             bool acquiredThisCall = false;
-            var acquireWatch = System.Diagnostics.Stopwatch.StartNew();
+            var acquireWatch = new System.Diagnostics.Stopwatch();
 
             try
             {
+                // 每秒最多检查一次。即使桌面完全静止，也不能漏掉亮度变化。
+                bool? previousHdr = _display.IsHdr;
+                bool changed = _display.Refresh(_deviceName);
+                // 某些驱动切换到 HDR 后旧复制对象仍然只提供 BGRA8，重新协商浮点格式。
+                if (previousHdr == false && _display.IsHdr == true &&
+                    _sourceFormat == Format.B8G8R8A8_UNorm && !_legacy)
+                {
+                    Reinitialize();
+                    return false;
+                }
+                if (changed && _sourceFormat == Format.R16G16B16A16_Float)
+                {
+                    _refreshColor = true;
+                    _hdrConverter = null;
+                }
+                acquireWatch.Start();
                 OutputDuplicateFrameInformation frameInfo;
                 // 超时只影响静止桌面多久重试一次，不限制有变化时的帧率
                 // （有新帧时 Acquire 会立即返回）。100ms 避免静止画面空转耗 CPU。
@@ -214,7 +238,14 @@ namespace LocalRemoteDesktop.Capture
                 if (result.Failure)
                 {
                     if (result.Code == SharpDX.DXGI.ResultCode.WaitTimeout.Result.Code)
-                        return false; // 无新帧
+                    {
+                        if (!_refreshColor || !_hasDesktop)
+                            return false;
+                        bool refreshAll = true;
+                        pixels = ConvertDesktop(null, ref refreshAll, default(RawRectangle));
+                        // 空变化区域通知编码端用本次白点重新发送整张底图。
+                        return true;
+                    }
                     CaptureFailed = true;
                     if (result.Code == SharpDX.DXGI.ResultCode.AccessLost.Result.Code)
                     {
@@ -227,7 +258,7 @@ namespace LocalRemoteDesktop.Capture
                 acquiredThisCall = true;
                 _frameAcquired = true;
                 // 只有鼠标更新的通知不能用来初始化桌面底图。
-                if (resource == null || (_stagingTex == null && frameInfo.LastPresentTime == 0))
+                if (resource == null || (!_hasDesktop && frameInfo.LastPresentTime == 0))
                 {
                     ReleaseFrameNoThrow();
                     return false;
@@ -237,117 +268,36 @@ namespace LocalRemoteDesktop.Capture
                 {
                     var desc = texture.Description;
 
-                    if (_stagingTex == null ||
-                        _stagingTex.Description.Width != desc.Width ||
-                        _stagingTex.Description.Height != desc.Height ||
-                        _stagingTex.Description.Format != desc.Format)
+                    sizeChanged = Width != desc.Width || Height != desc.Height || _sourceFormat != desc.Format;
+                    if (sizeChanged)
                     {
-                        _stagingTex?.Dispose();
-                        _stagingTex = CreateStagingTexture(desc.Width, desc.Height, desc.Format);
+                        ResetConversion();
                         Width = desc.Width;
                         Height = desc.Height;
-                        sizeChanged = true;
-                        string mode = $"DXGI {Width}x{Height} {desc.Format}";
-                        if (desc.Format == Format.R16G16B16A16_Float)
-                        {
-                            double whiteScale = DisplayWhiteLevel.GetWhiteScale(_deviceName);
-                            _hdrConverter = new HdrConverter(whiteScale);
-                            mode += $" HDR 转换，SDR 白点 {whiteScale * 80:F1} 尼特";
-                        }
-                        Utils.FrameDiagnostics.SetCaptureMode(mode);
-                        Utils.FrameDiagnostics.RecordEvent(mode);
+                        _sourceFormat = desc.Format;
                     }
 
-                    var region = ComputeDirtyRegion(frameInfo, desc.Width, desc.Height);
-                    // 重连或补图时必须重新读取整张纹理，防止复用失效的局部缓存。
-                    var isFullFrame = forceFullFrame || sizeChanged || IsEmpty(region);
-
-                    // GPU 端拷贝：尺寸变化时必须整屏，否则只拷贝脏区域
-                    if (isFullFrame)
-                        _context.CopyResource(texture, _stagingTex);
-                    else
-                        CopyRegion(texture, _stagingTex, region);
-
-                    // Map 到 CPU
-                    DataBox mapSource = default(DataBox);
-                    bool mapped = false;
-                    try
-                    {
-                        mapSource = _context.MapSubresource(
-                            _stagingTex, 0, MapMode.Read, MapFlags.None);
-                        mapped = true;
-
-                        int rowPitch = mapSource.RowPitch;
-                        int bpp = 4;
-                        int stride = Width * bpp;
-                        int totalSize = stride * Height;
-
-                        var copyWatch = System.Diagnostics.Stopwatch.StartNew();
-
-                        // 复用缓冲区：分辨率不变时只分配一次，避免每帧 8MB 的 GC 压力。
-                        if (_pixelBuffer == null || _pixelBuffer.Length != totalSize)
-                            _pixelBuffer = new byte[totalSize];
-
-                        pixels = _pixelBuffer;
-
-                        if (desc.Format == Format.R16G16B16A16_Float)
-                        {
-                            // 只转换本次更新的区域，其他位置复用上一帧转换后的 BGRA。
-                            if (isFullFrame)
-                                _hdrConverter.CopyToBgra(mapSource.DataPointer, rowPitch, pixels, Width,
-                                    0, 0, Width, Height);
-                            else
-                                _hdrConverter.CopyToBgra(mapSource.DataPointer, rowPitch, pixels, Width,
-                                    region.Left, region.Top, region.Right, region.Bottom);
-                        }
-                        else if (!isFullFrame)
-                        {
-                            CopyBgraRegion(mapSource.DataPointer, rowPitch, pixels, stride, region);
-                        }
-                        else if (rowPitch == stride)
-                        {
-                            Marshal.Copy(mapSource.DataPointer, pixels, 0, totalSize);
-                        }
-                        else
-                        {
-                            for (int y = 0; y < Height; y++)
-                            {
-                                IntPtr srcRow = IntPtr.Add(mapSource.DataPointer, y * rowPitch);
-                                Marshal.Copy(srcRow, pixels, y * stride, stride);
-                            }
-                        }
-                        copyWatch.Stop();
-
-                        // 记录本帧各阶段耗时，仅诊断用。
-                        Utils.FrameDiagnostics.RecordAcquire(acquireWatch.ElapsedMilliseconds);
-                        Utils.FrameDiagnostics.RecordCopy(copyWatch.ElapsedMilliseconds);
-
+                    var region = ComputeDirtyRegion(frameInfo, Width, Height);
+                    bool full = !_hasDesktop || forceFullFrame || _refreshColor || IsEmpty(region);
+                    pixels = ConvertDesktop(texture, ref full, region);
+                    Utils.FrameDiagnostics.RecordAcquire(acquireWatch.ElapsedMilliseconds);
+                    if (!full)
                         dirtyRect = region;
 
-                        // 关键：像素已经拷到 CPU 缓冲区，立刻释放帧。
-                        // DXGI 要求 ReleaseFrame 之后才交付下一帧，而编码要花 10~15ms，
-                        // 把释放留到编码之后会让这段窗口内的 vsync 全部丢弃，帧率被压到一半。
-                        // 这里提前释放，由 ScreenCapture 不再重复释放。
-                        if (!ReleaseFrameNoThrow())
-                        {
-                            CaptureFailed = true;
-                            Initialized = false;
-                            return false;
-                        }
-                        return true;
-                    }
-                    finally
+                    if (!ReleaseFrameNoThrow())
                     {
-                        if (mapped)
-                            _context.UnmapSubresource(_stagingTex, 0);
+                        CaptureFailed = true;
+                        Initialized = false;
+                        return false;
                     }
+                    return true;
                 }
             }
             catch (SharpDXException ex)
             {
                 // Acquire 成功后，后续 Query/Copy/Map/Marshal 任一步异常都必须配对释放帧。
                 bool released = !acquiredThisCall || ReleaseFrameNoThrow();
-                if (!released ||
+                if (!released || (_legacy && _sourceFormat == Format.R16G16B16A16_Float) ||
                     ex.ResultCode.Code == SharpDX.DXGI.ResultCode.AccessLost.Result.Code)
                 {
                     Reinitialize();
@@ -359,7 +309,8 @@ namespace LocalRemoteDesktop.Capture
             }
             catch (Exception ex)
             {
-                if (acquiredThisCall && !ReleaseFrameNoThrow())
+                bool released = !acquiredThisCall || ReleaseFrameNoThrow();
+                if (!released || (_legacy && _sourceFormat == Format.R16G16B16A16_Float))
                     Reinitialize();
 
                 CaptureFailed = true;
@@ -511,6 +462,131 @@ namespace LocalRemoteDesktop.Capture
             }
         }
 
+        private byte[] ConvertDesktop(Texture2D texture, ref bool full, RawRectangle region)
+        {
+            bool fp16 = _sourceFormat == Format.R16G16B16A16_Float;
+            bool report = !_hasDesktop || _refreshColor;
+            var watch = System.Diagnostics.Stopwatch.StartNew();
+            var area = full ? new RawRectangle(0, 0, Width, Height) : region;
+            byte[] pixels = null;
+            if (fp16 && !_disableGpu)
+            {
+                try
+                {
+                    if (_gpu == null)
+                        _gpu = new HdrGpuConverter(_device, _context, Width, Height);
+                    var converted = _gpu.Convert(texture, area, _display.Scale);
+                    pixels = ReadPixels(converted, Format.B8G8R8A8_UNorm, full, area);
+                }
+                catch (Exception ex)
+                {
+                    // 同一采集实例不反复创建失败的着色器，切换路径后先重建完整底图。
+                    Utils.FrameDiagnostics.RecordEvent("HDR GPU 转换失败，切换 CPU：" + ex.Message);
+                    _disableGpu = true;
+                    ResetConversion();
+                    if (texture == null)
+                        throw;
+                    report = true;
+                    full = true;
+                    area = new RawRectangle(0, 0, Width, Height);
+                }
+            }
+
+            if (pixels == null)
+            {
+                try
+                {
+                    if (fp16 && _hdrConverter == null)
+                        _hdrConverter = new HdrConverter(_display.Scale);
+                    pixels = ReadPixels(texture, _sourceFormat, full, area);
+                }
+                catch (Exception ex) when (fp16)
+                {
+                    _legacy = true;
+                    Utils.FrameDiagnostics.RecordEvent("HDR CPU 转换失败，准备改用 BGRA8：" + ex.Message);
+                    throw;
+                }
+            }
+
+            _hasDesktop = true;
+            _refreshColor = false;
+            Utils.FrameDiagnostics.RecordCopy(watch.ElapsedMilliseconds);
+            if (report)
+            {
+                string mode = $"DXGI {Width}x{Height} {_sourceFormat} {_deviceName} {_display.Mode}";
+                if (fp16)
+                    mode += $" {(_gpu == null ? "CPU" : "GPU")} 转换，白点 {_display.Scale * 80:F1} 尼特";
+                Utils.FrameDiagnostics.SetCaptureMode(mode);
+                Utils.FrameDiagnostics.RecordEvent($"{mode}，转换及读回 {watch.Elapsed.TotalMilliseconds:F2} ms");
+            }
+            return pixels;
+        }
+
+        private byte[] ReadPixels(Texture2D source, Format format, bool isFullFrame, RawRectangle region)
+        {
+            if (_stagingTex == null)
+                _stagingTex = CreateStagingTexture(Width, Height, format);
+            if (source != null)
+            {
+                if (isFullFrame)
+                    _context.CopyResource(source, _stagingTex);
+                else
+                    CopyRegion(source, _stagingTex, region);
+            }
+
+            var mapSource = _context.MapSubresource(_stagingTex, 0, MapMode.Read, MapFlags.None);
+            try
+            {
+                int rowPitch = mapSource.RowPitch;
+                int stride = Width * 4;
+                int totalSize = checked(stride * Height);
+
+                // 复用缓冲区：分辨率不变时只分配一次，避免每帧 8MB 的 GC 压力。
+                if (_pixelBuffer == null || _pixelBuffer.Length != totalSize)
+                    _pixelBuffer = new byte[totalSize];
+
+                var pixels = _pixelBuffer;
+
+                if (_hdrConverter != null)
+                {
+                    // 只转换本次更新的区域，其他位置复用上一帧转换后的 BGRA。
+                    _hdrConverter.CopyToBgra(mapSource.DataPointer, rowPitch, pixels, Width,
+                        region.Left, region.Top, region.Right, region.Bottom);
+                }
+                else if (!isFullFrame)
+                {
+                    CopyBgraRegion(mapSource.DataPointer, rowPitch, pixels, stride, region);
+                }
+                else if (rowPitch == stride)
+                {
+                    Marshal.Copy(mapSource.DataPointer, pixels, 0, totalSize);
+                }
+                else
+                {
+                    for (int y = 0; y < Height; y++)
+                    {
+                        IntPtr srcRow = IntPtr.Add(mapSource.DataPointer, y * rowPitch);
+                        Marshal.Copy(srcRow, pixels, y * stride, stride);
+                    }
+                }
+                return pixels;
+            }
+            finally
+            {
+                _context.UnmapSubresource(_stagingTex, 0);
+            }
+        }
+
+        private void ResetConversion()
+        {
+            _hasDesktop = false;
+            _gpu?.Dispose();
+            _gpu = null;
+            _stagingTex?.Dispose();
+            _stagingTex = null;
+            _hdrConverter = null;
+        }
+
         private Texture2D CreateStagingTexture(int width, int height, Format format)
         {
             var desc = new Texture2DDescription
@@ -543,9 +619,11 @@ namespace LocalRemoteDesktop.Capture
             Initialized = false;
             ReleaseFrameNoThrow();
 
-            _stagingTex?.Dispose();
-            _stagingTex = null;
-            _hdrConverter = null;
+            ResetConversion();
+            _display?.Dispose();
+            _display = null;
+            _sourceFormat = Format.Unknown;
+            _refreshColor = false;
             _duplication?.Dispose();
             _duplication = null;
             _context?.Dispose();

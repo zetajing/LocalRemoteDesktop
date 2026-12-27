@@ -1,10 +1,11 @@
 using System;
 using System.Runtime.InteropServices;
+using SharpDX.DXGI;
 
 namespace LocalRemoteDesktop.Capture
 {
     /// <summary>按 DXGI 输出名称查询 Windows 中对应显示器的 SDR 白色亮度。</summary>
-    internal static class DisplayWhiteLevel
+    internal sealed class DisplayWhiteLevel : IDisposable
     {
         private const uint ONLY_ACTIVE_PATHS = 2;
         private const uint GET_SOURCE_NAME = 1;
@@ -59,17 +60,108 @@ namespace LocalRemoteDesktop.Capture
         [DllImport("user32.dll")]
         private static extern int DisplayConfigGetDeviceInfo(ref WhiteLevel target);
 
-        internal static double GetWhiteScale(string deviceName)
+        private Factory1 _factory;
+        private Output6 _output;
+        private long _nextCheck;
+        private double? _lastHdrScale;
+        private bool _reportedFailure;
+        internal bool? IsHdr { get; private set; }
+        internal double Scale { get; private set; } = 1.0;
+        internal string Mode => !IsHdr.HasValue ? "未知" : IsHdr.Value ? "HDR" : "SDR/WCG";
+
+        // 显示器描述是快照。系统切换高级颜色时旧工厂可能失效，必须重新按设备名匹配。
+        internal bool Refresh(string deviceName)
+        {
+            long now = System.Diagnostics.Stopwatch.GetTimestamp();
+            if (now < _nextCheck)
+                return false;
+            _nextCheck = now + System.Diagnostics.Stopwatch.Frequency;
+
+            bool? hdr = null;
+            try
+            {
+                if (_factory == null || !_factory.IsCurrent)
+                    FindOutput(deviceName);
+                if (_output != null)
+                {
+                    var space = _output.Description1.ColorSpace;
+                    hdr = space == ColorSpaceType.RgbFullG2084NoneP2020 ||
+                        space == ColorSpaceType.RgbStudioG2084NoneP2020;
+                }
+            }
+            catch (SharpDX.SharpDXException ex)
+            {
+                Dispose();
+                System.Diagnostics.Debug.WriteLine("读取显示器颜色空间失败：" + ex.Message);
+            }
+
+            // 老系统没有 Output6 时保留原先按白点转换的兼容路径。
+            bool needsWhite = (hdr ?? IsHdr) != false;
+            double? scale = needsWhite ? QueryWhiteScale(deviceName) : null;
+            bool changed = Update(hdr, scale);
+            bool failed = !hdr.HasValue || (needsWhite && !scale.HasValue);
+            if (failed && !_reportedFailure)
+                Utils.FrameDiagnostics.RecordEvent($"显示状态读取不完整，{deviceName} {Mode}，使用白点 {Scale * 80:F1} 尼特");
+            _reportedFailure = failed;
+            return changed;
+        }
+
+        internal bool Update(bool? hdr, double? scale)
+        {
+            bool? mode = hdr ?? IsHdr;
+            // WCG 桌面也可能是 FP16，此时 1.0 已经是 SDR 白色。
+            if (mode != false && scale > 0)
+                _lastHdrScale = scale;
+            double next = mode == false ? 1.0 : (_lastHdrScale ?? 1.0);
+            bool changed = IsHdr != mode || Scale != next;
+            IsHdr = mode;
+            Scale = next;
+            return changed;
+        }
+
+        private void FindOutput(string deviceName)
+        {
+            Dispose();
+            _factory = new Factory1();
+            for (int i = 0; i < _factory.GetAdapterCount1(); i++)
+            {
+                using (var adapter = _factory.GetAdapter1(i))
+                {
+                    for (int j = 0; j < adapter.GetOutputCount(); j++)
+                    {
+                        using (var output = adapter.GetOutput(j))
+                        {
+                            if (!string.Equals(output.Description.DeviceName, deviceName, StringComparison.OrdinalIgnoreCase))
+                                continue;
+                            _output = output.QueryInterfaceOrNull<Output6>();
+                            return;
+                        }
+                    }
+                }
+            }
+            // 热插拔期间未找到此显示器，下一轮重新匹配。
+            Dispose();
+        }
+
+        public void Dispose()
+        {
+            _output?.Dispose();
+            _output = null;
+            _factory?.Dispose();
+            _factory = null;
+        }
+
+        private static double? QueryWhiteScale(string deviceName)
         {
             int result = GetDisplayConfigBufferSizes(ONLY_ACTIVE_PATHS, out uint pathCount, out uint modeCount);
             if (result != 0)
-                return UseReferenceWhite(result);
+                return null;
 
             var paths = new DisplayPath[pathCount];
             var modes = new DisplayMode[modeCount];
             result = QueryDisplayConfig(ONLY_ACTIVE_PATHS, ref pathCount, paths, ref modeCount, modes, IntPtr.Zero);
             if (result != 0)
-                return UseReferenceWhite(result);
+                return null;
 
             for (int i = 0; i < pathCount; i++)
             {
@@ -99,13 +191,7 @@ namespace LocalRemoteDesktop.Capture
                 break;
             }
 
-            return UseReferenceWhite(result);
-        }
-
-        private static double UseReferenceWhite(int result)
-        {
-            Utils.FrameDiagnostics.RecordEvent($"未取得 SDR 白色亮度，使用 scRGB 参考白，Win32={result}");
-            return 1.0;
+            return null;
         }
     }
 }

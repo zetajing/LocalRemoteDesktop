@@ -1,4 +1,4 @@
-param([int]$StressSeconds = 0, [int]$Sessions = 25)
+param([int]$StressSeconds = 0, [int]$Sessions = 25, [switch]$HdrOnly)
 $ErrorActionPreference = 'Stop'
 $root = Split-Path $PSScriptRoot
 $release = Join-Path $root 'LocalRemoteDesktop\bin\Release\net462'
@@ -9,7 +9,8 @@ Copy-Item "$release\LocalRemoteDesktop.exe", "$release\*.dll" -Destination $outp
 $test = Join-Path $output 'SessionTests.exe'
 & "$framework\csc.exe" /nologo /reference:System.Xaml.dll /codepage:65001 "/out:$test" "/reference:$release\LocalRemoteDesktop.exe" `
     "/reference:$framework\WPF\WindowsBase.dll" "/reference:$framework\WPF\PresentationCore.dll" `
-    "/reference:$framework\WPF\PresentationFramework.dll" "$PSScriptRoot\SessionTests.cs" "$PSScriptRoot\Stress.cs"
+    "/reference:$output\SharpDX.dll" "/reference:$output\SharpDX.DXGI.dll" "/reference:$output\SharpDX.Direct3D11.dll" `
+    "/reference:$framework\WPF\PresentationFramework.dll" "$PSScriptRoot\HdrTests.cs" "$PSScriptRoot\SessionTests.cs" "$PSScriptRoot\Stress.cs"
 if ($LASTEXITCODE -ne 0) { throw 'Test compilation failed' }
-& $test $StressSeconds $Sessions
+& $test $StressSeconds $Sessions $HdrOnly.IsPresent
 if ($LASTEXITCODE -ne 0) { throw 'Session tests failed' }
