@@ -50,6 +50,9 @@ namespace LocalRemoteDesktop.Models
         /// <summary>文件传输最终结果 (Server → Client)</summary>
         FileTransferResult = 0x16,
 
+        /// <summary>协商后使用，负载为原文件消息类型、4 字节传输编号及原负载。</summary>
+        FileEnvelope = 0x17,
+
         /// <summary>心跳</summary>
         Heartbeat = 0xFF,
 

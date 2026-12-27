@@ -24,7 +24,9 @@ namespace LocalRemoteDesktop
         private RemoteServer _server;
         private ScreenCapture _capture;
         private Thread _captureThread;
-        private int _clipboardPollInProgress;
+        private ClipboardWorker _clipboard;
+        private readonly FrameBuffers _buffers = new FrameBuffers();
+        private int _transferId;
         private volatile bool _running;
         private readonly object _disposeLock = new object();
         private bool _disposed;
@@ -46,7 +48,17 @@ namespace LocalRemoteDesktop
 
             // 专用采集线程：编码完立刻采下一帧，没有 Timer 的调度开销。
             // 之前用 Timer.Change(0) 每帧要多花几十毫秒排队，帧率被压掉一半以上。
-            _captureThread = new Thread(CaptureLoop)
+            _captureThread = new Thread(() =>
+            {
+                try
+                {
+                    CaptureLoop();
+                }
+                finally
+                {
+                    _capture.Dispose();
+                }
+            })
             {
                 IsBackground = true,
                 Name = "ScreenCaptureLoop"
@@ -57,7 +69,9 @@ namespace LocalRemoteDesktop
             StartFrameSender();
 
             // 启动剪贴板同步
-            StartClipboardSync();
+            _clipboard = new ClipboardWorker(
+                () => _running && HasPermission(SessionPermissions.SyncClipboard) ? _server.CurrentSessionId : 0,
+                (session, bytes) => _server.SendForSession(session, new ProtocolFrame(FrameType.ClipboardText, bytes)));
         }
 
         /// <summary>运行时切换捕获的显示器</summary>
@@ -95,6 +109,7 @@ namespace LocalRemoteDesktop
         {
             while (_running)
             {
+                MemoryStream buffer = null;
                 try
                 {
                     long sessionId = _server.CurrentSessionId;
@@ -105,7 +120,8 @@ namespace LocalRemoteDesktop
                     }
 
                     var captureWatch = System.Diagnostics.Stopwatch.StartNew();
-                    var tiles = _capture.CaptureChangedTiles(out int width, out int height);
+                    buffer = _buffers.Rent();
+                    var tiles = _capture.CaptureChangedTiles(buffer, out int width, out int height);
                     captureWatch.Stop();
 
                     if (tiles.Count == 0)
@@ -126,7 +142,8 @@ namespace LocalRemoteDesktop
                     var sendWatch = System.Diagnostics.Stopwatch.StartNew();
                     var first = tiles[0];
                     bool isFullFrame = first.X == 0 && first.Y == 0 && first.Width == width && first.Height == height;
-                    EnqueueFrame(new PendingFrame(sessionId, width, height, tiles), isFullFrame);
+                    if (EnqueueFrame(new PendingFrame(sessionId, width, height, tiles, buffer), isFullFrame))
+                        buffer = null; // 交给发送线程，写完或被完整帧替换后归还。
                     sendWatch.Stop();
 
                     FrameDiagnostics.Record(
@@ -138,6 +155,10 @@ namespace LocalRemoteDesktop
                     System.Diagnostics.Debug.WriteLine(
                         $"[Server] Capture loop error: {ex.Message}");
                     Thread.Sleep(IdleDelayMilliseconds);
+                }
+                finally
+                {
+                    _buffers.Return(buffer);
                 }
             }
         }
@@ -151,8 +172,12 @@ namespace LocalRemoteDesktop
             internal int Width { get; }
             internal int Height { get; }
 
-            internal PendingFrame(long sessionId, int width, int height, IList<ScreenCapture.TileInfo> tiles)
+            internal MemoryStream Buffer { get; }
+
+            internal PendingFrame(long sessionId, int width, int height,
+                IList<ScreenCapture.TileInfo> tiles, MemoryStream buffer)
             {
+                Buffer = buffer;
                 SessionId = sessionId;
                 Width = width;
                 Height = height;
@@ -163,7 +188,6 @@ namespace LocalRemoteDesktop
         }
 
         private readonly object _frameQueueLock = new object();
-        private readonly AutoResetEvent _frameQueued = new AutoResetEvent(false);
         private PendingFrame _pendingFrame;
         private Thread _frameSenderThread;
         private volatile bool _frameSenderRunning;
@@ -171,20 +195,23 @@ namespace LocalRemoteDesktop
         /// <summary>
         /// 全帧可以覆盖旧帧。局部更新依赖前一帧，等待发送线程取走后再入队。
         /// </summary>
-        private void EnqueueFrame(PendingFrame frame, bool isFullFrame)
+        private bool EnqueueFrame(PendingFrame frame, bool isFullFrame)
         {
             lock (_frameQueueLock)
             {
                 while (!isFullFrame && _pendingFrame != null && _running)
                     Monitor.Wait(_frameQueueLock, 100);
-                if (!_running)
-                    return;
-                if (_server.CurrentSessionId != frame.SessionId)
-                    return;
+                if (!_running || _server.CurrentSessionId != frame.SessionId)
+                    return false;
+                if (_pendingFrame != null)
+                {
+                    _buffers.Return(_pendingFrame.Buffer);
+                    FrameDiagnostics.RecordReplacement();
+                }
                 _pendingFrame = frame;
+                Monitor.PulseAll(_frameQueueLock);
+                return true;
             }
-
-            _frameQueued.Set();
         }
 
         private void StartFrameSender()
@@ -204,18 +231,17 @@ namespace LocalRemoteDesktop
             int sentWidth = 0, sentHeight = 0;
             while (_frameSenderRunning)
             {
-                _frameQueued.WaitOne(100);
-
                 PendingFrame frame;
                 lock (_frameQueueLock)
                 {
+                    while (_pendingFrame == null && _frameSenderRunning)
+                        Monitor.Wait(_frameQueueLock);
+                    if (!_frameSenderRunning)
+                        return;
                     frame = _pendingFrame;
                     _pendingFrame = null;
                     Monitor.PulseAll(_frameQueueLock);
                 }
-
-                if (frame == null || !_frameSenderRunning)
-                    continue;
 
                 try
                 {
@@ -236,9 +262,11 @@ namespace LocalRemoteDesktop
 
                     foreach (var tile in frame.Tiles)
                     {
-                        var image = ProtocolFrame.CreateTile(tile.X, tile.Y, tile.Width, tile.Height, tile.JpegData);
+                        var image = ProtocolFrame.FromTileBuffer(tile);
+                        var watch = System.Diagnostics.Stopwatch.StartNew();
                         if (!_server.SendForSession(sessionId, image))
                             break;
+                        FrameDiagnostics.RecordNetwork(watch.ElapsedMilliseconds, tile.JpegLength);
                     }
 
                     _server.SendForSession(sessionId, new ProtocolFrame(FrameType.TileEnd, Array.Empty<byte>()));
@@ -247,29 +275,55 @@ namespace LocalRemoteDesktop
                 {
                     System.Diagnostics.Debug.WriteLine(
                         $"[Server] Frame send failed: {ex.Message}");
+                    _capture.RequestFullFrame();
+                }
+                finally
+                {
+                    _buffers.Return(frame.Buffer);
                 }
             }
         }
 
         private void StopFrameSender()
         {
-            _frameSenderRunning = false;
-            _frameQueued.Set();
+            lock (_frameQueueLock)
+            {
+                _frameSenderRunning = false;
+                _buffers.Return(_pendingFrame?.Buffer);
+                _pendingFrame = null;
+                Monitor.PulseAll(_frameQueueLock);
+            }
 
             var thread = _frameSenderThread;
             _frameSenderThread = null;
-            if (thread != null && thread.IsAlive)
-                thread.Join(500);
-
-            _frameQueued.Dispose();
+            if (thread != null && thread.IsAlive && !thread.Join(1500))
+                FrameDiagnostics.RecordEvent("发送线程仍在退出，当前缓冲区由该线程释放");
         }
 
         #endregion
 
         private void OnFrameReceived(ProtocolFrame frame)
         {
+            if (!_running)
+                return;
             try
             {
+                frame = frame.OpenFileMessage(out int id);
+                if (frame.Type == FrameType.FileRequest)
+                {
+                    if (_receivingFileStream != null && id != _transferId)
+                    {
+                        var busy = System.Text.Encoding.UTF8.GetBytes("已有文件传输中");
+                        _server.Send(ProtocolFrame.ForFile(FrameType.FileReject, id, busy));
+                        return;
+                    }
+                    _transferId = id;
+                }
+                else if ((frame.Type == FrameType.FileData || frame.Type == FrameType.FileEnd) && id != _transferId)
+                {
+                    return;
+                }
+
                 switch (frame.Type)
                 {
                     case FrameType.MouseMove:
@@ -322,7 +376,7 @@ namespace LocalRemoteDesktop
                         }
                         break;
 
-                    // ---- 心跳回显 ----
+                    // 补图与心跳回显
                     case FrameType.RequestFullFrame:
                         _capture.RequestFullFrame();
                         break;
@@ -334,7 +388,7 @@ namespace LocalRemoteDesktop
                     // ---- 剪贴板同步 ----
                     case FrameType.ClipboardText:
                         if (HasPermission(SessionPermissions.SyncClipboard))
-                            SetServerClipboard(frame);
+                            _clipboard?.Receive(frame.Payload);
                         break;
 
                     // ---- 文件传输 ----
@@ -356,9 +410,10 @@ namespace LocalRemoteDesktop
                         break;
                 }
             }
-            catch
+            catch (Exception ex)
             {
-                // 忽略异常
+                FrameDiagnostics.RecordEvent($"处理 {frame.Type} 失败：{ex.GetType().Name}");
+                throw;
             }
         }
 
@@ -439,6 +494,7 @@ namespace LocalRemoteDesktop
         {
             lock (_frameQueueLock)
             {
+                _buffers.Return(_pendingFrame?.Buffer);
                 _pendingFrame = null;
                 Monitor.PulseAll(_frameQueueLock);
             }
@@ -521,7 +577,7 @@ namespace LocalRemoteDesktop
                     _receivingFileBytesWritten = 0;
                     _receivingNextSequence = 0;
 
-                    _server?.Send(new ProtocolFrame(FrameType.FileAccept, Array.Empty<byte>()));
+                    _server?.Send(ProtocolFrame.ForFile(FrameType.FileAccept, _transferId, Array.Empty<byte>()));
                     System.Diagnostics.Debug.WriteLine(
                         $"[Server] Receiving file: {_receivingRelativePath}");
                 }
@@ -755,7 +811,7 @@ namespace LocalRemoteDesktop
         private void RejectFileRequest(string message)
         {
             var payload = System.Text.Encoding.UTF8.GetBytes(message ?? "文件传输被拒绝");
-            _server?.Send(new ProtocolFrame(FrameType.FileReject, payload));
+            _server?.Send(ProtocolFrame.ForFile(FrameType.FileReject, _transferId, payload));
         }
 
         private void FailActiveFileTransfer(string message)
@@ -787,8 +843,9 @@ namespace LocalRemoteDesktop
             {
                 _receivingFileStream?.Dispose();
             }
-            catch
+            catch (Exception ex)
             {
+                FrameDiagnostics.RecordEvent("关闭临时文件失败：" + ex.Message);
             }
             _receivingFileStream = null;
 
@@ -826,77 +883,7 @@ namespace LocalRemoteDesktop
             var payload = new byte[1 + messageBytes.Length];
             payload[0] = succeeded ? (byte)1 : (byte)0;
             Buffer.BlockCopy(messageBytes, 0, payload, 1, messageBytes.Length);
-            _server?.Send(new ProtocolFrame(FrameType.FileTransferResult, payload));
-        }
-
-        #endregion
-
-        #region 剪贴板同步
-
-        private string _lastServerClipboard;
-        private Timer _clipboardTimer;
-
-        private void StartClipboardSync()
-        {
-            _clipboardTimer = new Timer(_ =>
-            {
-                long sessionId = _server.CurrentSessionId;
-                if (!_running || sessionId == 0) return;
-                if (!HasPermission(SessionPermissions.SyncClipboard)) return;
-                if (Interlocked.Exchange(ref _clipboardPollInProgress, 1) != 0)
-                    return;
-
-                try
-                {
-                    // 在 STA 线程上访问剪贴板
-                    System.Threading.Thread staThread = new System.Threading.Thread(() =>
-                    {
-                        try
-                        {
-                            string text;
-                            if (ClipboardHelper.TryGetText(out text))
-                            {
-                                if (!string.IsNullOrEmpty(text) && text != _lastServerClipboard)
-                                {
-                                    _lastServerClipboard = text;
-                                    var payload = System.Text.Encoding.UTF8.GetBytes(text);
-                                    _server.SendForSession(sessionId, new ProtocolFrame(FrameType.ClipboardText, payload));
-                                }
-                            }
-                        }
-                        catch { }
-                    });
-                    staThread.SetApartmentState(System.Threading.ApartmentState.STA);
-                    staThread.Start();
-                    staThread.Join(1000); // 最多等1秒
-                }
-                catch { }
-                finally
-                {
-                    Interlocked.Exchange(ref _clipboardPollInProgress, 0);
-                }
-            }, null, 1000, 500); // 1秒后开始，每500ms
-        }
-
-        private void SetServerClipboard(ProtocolFrame frame)
-        {
-            try
-            {
-                var text = System.Text.Encoding.UTF8.GetString(frame.Payload);
-                if (!string.IsNullOrEmpty(text) && text != _lastServerClipboard)
-                {
-                    _lastServerClipboard = text;
-                    System.Threading.Thread staThread = new System.Threading.Thread(() =>
-                    {
-                        try { ClipboardHelper.TrySetText(text); }
-                        catch { }
-                    });
-                    staThread.SetApartmentState(System.Threading.ApartmentState.STA);
-                    staThread.Start();
-                    staThread.Join(1000);
-                }
-            }
-            catch { }
+            _server?.Send(ProtocolFrame.ForFile(FrameType.FileTransferResult, _transferId, payload));
         }
 
         #endregion
@@ -910,33 +897,19 @@ namespace LocalRemoteDesktop
                 _disposed = true;
                 _running = false;
 
-                // 采集线程可能阻塞在 Acquire（最多 100ms），等它退出再释放 DXGI 资源。
-                var captureThread = _captureThread;
-                _captureThread = null;
-                if (captureThread != null && captureThread.IsAlive &&
-                    !ReferenceEquals(Thread.CurrentThread, captureThread))
-                {
-                    captureThread.Join(500);
-                }
-
-                var clipboardTimer = _clipboardTimer;
-                _clipboardTimer = null;
-                clipboardTimer?.Dispose();
-
-                // 必须在关闭连接之前释放：断线时控制端已无法补发 KeyUp/MouseUp。
+                // 先关闭套接字解除读写阻塞，待业务回调结束后释放键鼠和文件。
+                _server?.Dispose();
+                _clipboard?.Dispose();
+                StopFrameSender();
                 EndSessionState("被控端已停止");
                 AbortActiveFileTransfer(false, null);
 
-                // 先停发送线程再关连接，避免它往已关闭的流里写。
-                StopFrameSender();
-                if (_server != null)
-                {
-                    _server.FrameReceived -= OnFrameReceived;
-                    _server.SessionStarted -= OnSessionStarted;
-                    _server.SessionEnded -= OnSessionEnded;
-                }
-                _server?.Dispose();
-                _capture?.Dispose();
+                var captureThread = _captureThread;
+                _captureThread = null;
+                if (captureThread != null && captureThread.IsAlive && !captureThread.Join(1500))
+                    FrameDiagnostics.RecordEvent("采集线程仍在退出，等待其自行释放采集资源");
+                else
+                    _capture?.Dispose();
             }
         }
     }

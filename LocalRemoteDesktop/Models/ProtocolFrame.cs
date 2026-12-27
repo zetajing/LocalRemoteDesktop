@@ -3,6 +3,33 @@ using System.IO;
 
 namespace LocalRemoteDesktop.Models
 {
+    /// <summary>采集、排队、发送各持有一份，接收和解码侧使用独立的池。</summary>
+    internal sealed class FrameBuffers
+    {
+        private readonly System.Collections.Generic.Stack<MemoryStream> _free =
+            new System.Collections.Generic.Stack<MemoryStream>();
+
+        internal MemoryStream Rent()
+        {
+            lock (_free)
+                return _free.Count == 0 ? new MemoryStream() : _free.Pop();
+        }
+
+        internal void Return(MemoryStream stream)
+        {
+            if (stream == null)
+                return;
+            stream.SetLength(0);
+            lock (_free)
+            {
+                if (_free.Count < 3 && stream.Capacity <= 16 * 1024 * 1024)
+                    _free.Push(stream);
+                else
+                    stream.Dispose();
+            }
+        }
+    }
+
     /// <summary>
     /// 二进制协议帧:
     /// [帧类型 (1 byte)] + [数据长度 (4 byte, little-endian)] + [数据体]
@@ -20,6 +47,18 @@ namespace LocalRemoteDesktop.Models
 
         public FrameType Type { get; set; }
         public byte[] Payload { get; set; } = Array.Empty<byte>();
+
+        private FrameBuffers _pool;
+        private MemoryStream _buffer;
+        private byte[] _tileHeader;
+        internal int ValidLength { get; private set; } = -1;
+        internal int PayloadLength => ValidLength < 0 ? Payload.Length : ValidLength;
+
+        internal void ReleaseImage()
+        {
+            _pool?.Return(_buffer);
+            _buffer = null;
+        }
 
         public ProtocolFrame() { }
 
@@ -75,6 +114,11 @@ namespace LocalRemoteDesktop.Models
         /// </summary>
         public static ProtocolFrame ReadFrom(Stream stream)
         {
+            return ReadIncoming(stream, null);
+        }
+
+        internal static ProtocolFrame ReadIncoming(Stream stream, FrameBuffers pool)
+        {
             if (stream == null)
                 throw new ArgumentNullException(nameof(stream));
 
@@ -85,11 +129,98 @@ namespace LocalRemoteDesktop.Models
             var payloadLength = ReadInt32LittleEndian(header, 1);
             ValidatePayloadLength(type, payloadLength);
 
+            if (type == FrameType.TileImage && pool != null)
+            {
+                var buffer = pool.Rent();
+                try
+                {
+                    if (buffer.Capacity < payloadLength)
+                        buffer.Capacity = Math.Min(MaxPayloadSize, payloadLength + payloadLength / 4);
+                    ReadExactly(stream, buffer.GetBuffer(), 0, payloadLength);
+                    return new ProtocolFrame(type, buffer.GetBuffer())
+                    {
+                        _pool = pool,
+                        _buffer = buffer,
+                        ValidLength = payloadLength
+                    };
+                }
+                catch
+                {
+                    pool.Return(buffer);
+                    throw;
+                }
+            }
+
             var payload = new byte[payloadLength];
             if (payloadLength > 0)
                 ReadExactly(stream, payload, 0, payloadLength);
 
             return new ProtocolFrame(type, payload);
+        }
+
+        // 调用方在同一发送锁内写完头和有效数据，避免为大图分配拼接数组。
+        internal void WriteTo(Stream stream)
+        {
+            int prefix = _tileHeader?.Length ?? 0;
+            int length = PayloadLength;
+            ValidatePayloadLength(Type, length + prefix);
+            if (length < 0 || length > Payload.Length)
+                throw new InvalidDataException("发送长度超出缓冲区");
+
+            var header = new byte[5 + prefix];
+            header[0] = (byte)Type;
+            WriteInt32LittleEndian(header, 1, length + prefix);
+            if (prefix > 0)
+                Buffer.BlockCopy(_tileHeader, 0, header, 5, prefix);
+            if (length > 0 && length <= 256)
+            {
+                // 键鼠等小包一次写出，避免开启 NoDelay 后每条指令拆成两次网络发送。
+                Array.Resize(ref header, 5 + prefix + length);
+                Buffer.BlockCopy(Payload, 0, header, 5 + prefix, length);
+                stream.Write(header, 0, header.Length);
+                return;
+            }
+            stream.Write(header, 0, header.Length);
+            if (length > 0)
+                stream.Write(Payload, 0, length);
+        }
+
+        internal static ProtocolFrame FromTileBuffer(Capture.ScreenCapture.TileInfo tile)
+        {
+            var header = CreateTile(tile.X, tile.Y, tile.Width, tile.Height, Array.Empty<byte>());
+            return new ProtocolFrame(FrameType.TileImage, tile.JpegData)
+            {
+                _tileHeader = header.Payload,
+                ValidLength = tile.JpegLength
+            };
+        }
+
+        internal static ProtocolFrame ForFile(FrameType type, int id, byte[] payload)
+        {
+            if (id == 0)
+                return new ProtocolFrame(type, payload);
+            var data = new byte[payload.Length + 5];
+            data[0] = (byte)type;
+            WriteInt32LittleEndian(data, 1, id);
+            Buffer.BlockCopy(payload, 0, data, 5, payload.Length);
+            return new ProtocolFrame(FrameType.FileEnvelope, data);
+        }
+
+        internal ProtocolFrame OpenFileMessage(out int id)
+        {
+            id = 0;
+            if (Type != FrameType.FileEnvelope)
+                return this;
+            if (Payload.Length < 5)
+                throw new InvalidDataException("文件传输头不完整");
+            id = ReadInt32LittleEndian(Payload, 1);
+            var type = (FrameType)Payload[0];
+            if (id <= 0 || type < FrameType.FileRequest || type > FrameType.FileTransferResult ||
+                type == FrameType.ClipboardText)
+                throw new InvalidDataException("文件传输编号或类型无效");
+            var data = new byte[Payload.Length - 5];
+            Buffer.BlockCopy(Payload, 5, data, 0, data.Length);
+            return new ProtocolFrame(type, data);
         }
 
         /// <summary>构造鼠标移动帧（归一化坐标 0.0-1.0，参考 CrossDesk 设计）</summary>
@@ -153,7 +284,36 @@ namespace LocalRemoteDesktop.Models
 
         private static bool IsValidPayloadLength(FrameType type, int payloadLength)
         {
-            return payloadLength >= 0 && payloadLength <= MaxPayloadSize;
+            if (payloadLength < 0 || payloadLength > MaxPayloadSize)
+                return false;
+            switch (type)
+            {
+                case FrameType.Heartbeat:
+                case FrameType.ScreenInfo:
+                case FrameType.SessionInfo:
+                case FrameType.RequestFullFrame:
+                case FrameType.TileEnd:
+                case FrameType.MouseMove:
+                case FrameType.MouseLeftDown:
+                case FrameType.MouseLeftUp:
+                case FrameType.MouseRightDown:
+                case FrameType.MouseRightUp:
+                case FrameType.MouseWheel:
+                case FrameType.KeyDown:
+                case FrameType.KeyUp:
+                    return payloadLength <= 16;
+                case FrameType.FileData:
+                case FrameType.FileEnvelope:
+                    return payloadLength <= 256 * 1024 + 9;
+                case FrameType.FileRequest:
+                case FrameType.FileAccept:
+                case FrameType.FileReject:
+                case FrameType.FileEnd:
+                case FrameType.FileTransferResult:
+                    return payloadLength <= 128 * 1024;
+                default:
+                    return true;
+            }
         }
 
         private static void ValidatePayloadLength(FrameType type, int payloadLength)

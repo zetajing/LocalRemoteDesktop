@@ -39,6 +39,7 @@ namespace LocalRemoteDesktop.Capture
 
         public int Width { get; private set; }
         public int Height { get; private set; }
+        internal bool CaptureFailed { get; private set; }
         public bool Initialized { get; private set; }
         public int MonitorIndex { get; private set; }
 
@@ -189,6 +190,7 @@ namespace LocalRemoteDesktop.Capture
         internal bool TryAcquireNextFrame(bool forceFullFrame, out byte[] pixels,
             out bool sizeChanged, out RawRectangle dirtyRect)
         {
+            CaptureFailed = false;
             pixels = null;
             sizeChanged = false;
             dirtyRect = new SharpDX.Mathematics.Interop.RawRectangle();
@@ -213,6 +215,7 @@ namespace LocalRemoteDesktop.Capture
                 {
                     if (result.Code == SharpDX.DXGI.ResultCode.WaitTimeout.Result.Code)
                         return false; // 无新帧
+                    CaptureFailed = true;
                     if (result.Code == SharpDX.DXGI.ResultCode.AccessLost.Result.Code)
                     {
                         Reinitialize();
@@ -297,6 +300,10 @@ namespace LocalRemoteDesktop.Capture
                                 _hdrConverter.CopyToBgra(mapSource.DataPointer, rowPitch, pixels, Width,
                                     region.Left, region.Top, region.Right, region.Bottom);
                         }
+                        else if (!isFullFrame)
+                        {
+                            CopyBgraRegion(mapSource.DataPointer, rowPitch, pixels, stride, region);
+                        }
                         else if (rowPitch == stride)
                         {
                             Marshal.Copy(mapSource.DataPointer, pixels, 0, totalSize);
@@ -321,8 +328,12 @@ namespace LocalRemoteDesktop.Capture
                         // DXGI 要求 ReleaseFrame 之后才交付下一帧，而编码要花 10~15ms，
                         // 把释放留到编码之后会让这段窗口内的 vsync 全部丢弃，帧率被压到一半。
                         // 这里提前释放，由 ScreenCapture 不再重复释放。
-                        ReleaseFrameNoThrow();
-
+                        if (!ReleaseFrameNoThrow())
+                        {
+                            CaptureFailed = true;
+                            Initialized = false;
+                            return false;
+                        }
                         return true;
                     }
                     finally
@@ -342,6 +353,7 @@ namespace LocalRemoteDesktop.Capture
                     Reinitialize();
                 }
 
+                CaptureFailed = true;
                 System.Diagnostics.Debug.WriteLine($"[DXGICapture] Acquire: {ex.Message}");
                 return false;
             }
@@ -350,6 +362,7 @@ namespace LocalRemoteDesktop.Capture
                 if (acquiredThisCall && !ReleaseFrameNoThrow())
                     Reinitialize();
 
+                CaptureFailed = true;
                 System.Diagnostics.Debug.WriteLine($"[DXGICapture] Acquire: {ex.Message}");
                 return false;
             }
@@ -428,6 +441,18 @@ namespace LocalRemoteDesktop.Capture
                 Right = right,
                 Bottom = bottom
             };
+        }
+
+        // GPU 行距可能包含对齐填充，目标数组按桌面宽度紧密排列。
+        internal static void CopyBgraRegion(IntPtr source, int rowPitch, byte[] pixels, int stride, RawRectangle region)
+        {
+            int leftBytes = region.Left * 4;
+            int rowBytes = (region.Right - region.Left) * 4;
+            for (int row = region.Top; row < region.Bottom; row++)
+            {
+                var start = IntPtr.Add(source, row * rowPitch + leftBytes);
+                Marshal.Copy(start, pixels, row * stride + leftBytes, rowBytes);
+            }
         }
 
         private static void Accumulate(

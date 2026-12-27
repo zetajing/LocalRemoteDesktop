@@ -69,6 +69,7 @@ namespace LocalRemoteDesktop.Network
             }
         }
         private Thread _acceptThread;
+        private Thread _receiver;
         private bool _running;
         private bool _disposed;
 
@@ -162,8 +163,35 @@ namespace LocalRemoteDesktop.Network
             }
         }
 
+        // 服务端只允许一个会话，整个监听周期复用一个接收线程。
+        private void ReceiveSessions()
+        {
+            while (true)
+            {
+                Connection current;
+                lock (_stateLock)
+                {
+                    while (_running && (_connection == null || _connection.SessionId == 0))
+                        Monitor.Wait(_stateLock);
+                    if (!_running)
+                        return;
+                    current = _connection;
+                }
+
+                ReceiveLoop(current);
+            }
+        }
+
         private void AcceptLoop(TcpListener listener)
         {
+            lock (_stateLock)
+            {
+                if (!_running)
+                    return;
+                _receiver = new Thread(ReceiveSessions) { IsBackground = true, Name = "ServerReceive" };
+                _receiver.Start();
+            }
+
             while (IsRunning())
             {
                 TcpClient pendingClient = null;
@@ -198,7 +226,9 @@ namespace LocalRemoteDesktop.Network
                         SessionStarted?.Invoke(SessionPermissions.All);
                         lock (_sendLock)
                         {
-                            var info = ProtocolFrame.CreateSessionInfo(SessionPermissions.All);
+                            // 第二字节为文件编号扩展版本，旧控制端仍只读取权限字节。
+                            var info = new ProtocolFrame(FrameType.SessionInfo,
+                                new byte[] { (byte)SessionPermissions.All, 1 });
                             var bytes = info.Serialize();
                             connection.Stream.Write(bytes, 0, bytes.Length);
                             lock (_stateLock)
@@ -206,15 +236,9 @@ namespace LocalRemoteDesktop.Network
                                 if (!_running)
                                     return;
                                 connection.SessionId = ++_nextSessionId;
+                                Monitor.PulseAll(_stateLock);
                             }
                         }
-
-                        var receiveThread = new Thread(() => ReceiveLoop(connection))
-                        {
-                            IsBackground = true,
-                            Name = "ServerReceive"
-                        };
-                        receiveThread.Start();
                     }
                     catch
                     {
@@ -305,8 +329,7 @@ namespace LocalRemoteDesktop.Network
 
                 try
                 {
-                    var data = frame.Serialize();
-                    connection.Stream.Write(data, 0, data.Length);
+                    frame.WriteTo(connection.Stream);
                     return true;
                 }
                 catch (Exception ex)
@@ -325,6 +348,7 @@ namespace LocalRemoteDesktop.Network
 
         public void Dispose()
         {
+            Thread acceptThread;
             TcpListener listener;
             TcpClient pendingClient;
             Connection connection;
@@ -336,18 +360,25 @@ namespace LocalRemoteDesktop.Network
 
                 _disposed = true;
                 _running = false;
+                Monitor.PulseAll(_stateLock);
                 listener = _listener;
                 pendingClient = _pendingClient;
                 connection = _connection;
                 _listener = null;
                 _pendingClient = null;
                 _connection = null;
+                acceptThread = _acceptThread;
                 _acceptThread = null;
             }
 
             listener?.Stop();
             pendingClient?.Close();
             connection?.Dispose();
+            if (acceptThread != null && acceptThread != Thread.CurrentThread && acceptThread.IsAlive)
+                acceptThread.Join(1000);
+            var receiver = _receiver;
+            if (receiver != null && receiver != Thread.CurrentThread && receiver.IsAlive && !receiver.Join(1500))
+                Utils.FrameDiagnostics.RecordEvent("接收线程仍在结束业务处理");
         }
 
         private bool IsRunning()
@@ -421,6 +452,10 @@ namespace LocalRemoteDesktop.Network
             {
                 // 清理完按键和临时文件后才允许下一次连接占用位置。
                 SessionEnded?.Invoke();
+            }
+            catch (Exception ex)
+            {
+                Utils.FrameDiagnostics.RecordEvent("会话清理失败：" + ex.Message);
             }
             finally
             {

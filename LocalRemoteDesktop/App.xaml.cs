@@ -269,6 +269,7 @@ namespace LocalRemoteDesktop
         protected override void OnExit(ExitEventArgs e)
         {
             _serverRunner?.Dispose();
+            Utils.FrameDiagnostics.Flush();
             _instanceGuard?.Dispose();
             _instanceGuard = null;
             base.OnExit(e);

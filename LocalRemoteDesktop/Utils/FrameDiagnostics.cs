@@ -2,6 +2,7 @@ using System;
 using System.Collections.Generic;
 using System.IO;
 using System.Text;
+using System.Threading;
 
 namespace LocalRemoteDesktop.Utils
 {
@@ -13,6 +14,15 @@ namespace LocalRemoteDesktop.Utils
     {
         private const int ReportIntervalMilliseconds = 5000;
 
+        private const int MaxLogBytes = 10 * 1024 * 1024;
+        private const int MaxLogFiles = 5;
+        private static readonly Queue<string> PendingLogs = new Queue<string>();
+        private static bool _writing;
+        private static string _lastEvent;
+        private static DateTime _lastEventUtc;
+        private static int _skipped;
+        private static long _sentBytes, _replacements;
+        private static readonly List<long> NetworkSamples = new List<long>();
         private static readonly object SyncRoot = new object();
         private static readonly List<long> CaptureSamples = new List<long>();
         private static readonly List<long> SendSamples = new List<long>();
@@ -24,22 +34,40 @@ namespace LocalRemoteDesktop.Utils
         internal static void RecordAcquire(long ms)
         {
             lock (SyncRoot)
-                _acquireSamples.Add(ms);
+                if (_acquireSamples.Count < 4096)
+                    _acquireSamples.Add(ms);
         }
 
         /// <summary>记录 GPU→CPU 像素拷贝阶段耗时。</summary>
         internal static void RecordCopy(long ms)
         {
             lock (SyncRoot)
-                _copySamples.Add(ms);
+                if (_copySamples.Count < 4096)
+                    _copySamples.Add(ms);
         }
 
         /// <summary>记录 JPEG 编码阶段耗时。</summary>
         internal static void RecordEncode(long ms)
         {
             lock (SyncRoot)
-                _encodeSamples.Add(ms);
+                if (_encodeSamples.Count < 4096)
+                    _encodeSamples.Add(ms);
         }
+        internal static void RecordNetwork(long milliseconds, int bytes)
+        {
+            lock (SyncRoot)
+            {
+                NetworkSamples.Add(milliseconds);
+                _sentBytes += bytes;
+            }
+        }
+
+        internal static void RecordReplacement()
+        {
+            lock (SyncRoot)
+                _replacements++;
+        }
+
         private static long _windowStartTicks;
         private static int _frameCount;
         private static long _pixelBytes;
@@ -54,7 +82,17 @@ namespace LocalRemoteDesktop.Utils
         internal static void RecordEvent(string message)
         {
             lock (SyncRoot)
+            {
+                var now = DateTime.UtcNow;
+                if (_lastEvent == message && (now - _lastEventUtc).TotalSeconds < 10)
+                {
+                    _skipped++;
+                    return;
+                }
+                _lastEvent = message;
+                _lastEventUtc = now;
                 AppendLog($"{DateTime.Now:yyyy-MM-dd HH:mm:ss}  {message}{Environment.NewLine}");
+            }
         }
 
         internal static void SetCaptureMode(string mode)
@@ -108,7 +146,7 @@ namespace LocalRemoteDesktop.Utils
                             // 用来看脏矩形是否真的在省带宽。
                             _pixelBytes += (long)tile.Width * tile.Height * 4;
                             if (tile.JpegData != null)
-                                _jpegBytes += tile.JpegData.Length;
+                                _jpegBytes += tile.JpegLength;
                         }
                     }
 
@@ -153,6 +191,11 @@ namespace LocalRemoteDesktop.Utils
                 $"中位={Percentile(SendSamples, 50)}ms  " +
                 $"P95={Percentile(SendSamples, 95)}ms  最大={Max(SendSamples)}ms");
 
+            NetworkSamples.Sort();
+            builder.AppendLine(
+                $"  图像写入(含等锁): 帧数={NetworkSamples.Count}  P95={Percentile(NetworkSamples, 95)}ms  " +
+                $"最大={Max(NetworkSamples)}ms  已写JPEG={_sentBytes / 1024.0 / seconds:F0}KB/s  覆盖={_replacements}");
+
             if (_acquireSamples.Count > 0)
             {
                 _acquireSamples.Sort();
@@ -170,27 +213,87 @@ namespace LocalRemoteDesktop.Utils
                 builder.AppendLine(
                     $"  数据量: 原始={_pixelBytes / 1024.0:F0}KB  " +
                     $"压缩后={_jpegBytes / 1024.0:F0}KB  压缩比={ratio:F1}%  " +
-                    $"带宽≈{_jpegBytes / 1024.0 / seconds:F0}KB/s");
+                    $"编码量≈{_jpegBytes / 1024.0 / seconds:F0}KB/s");
             }
 
             AppendLog(builder.ToString());
         }
 
+        // 调用者持有 SyncRoot。磁盘变慢时只丢诊断，不阻塞截图或堆积无限任务。
         private static void AppendLog(string message)
         {
-            try
+            if (PendingLogs.Count >= 128)
             {
-                File.AppendAllText(LogPath, message, new UTF8Encoding(false));
+                _skipped++;
+                return;
             }
-            catch (Exception ex)
+            if (_skipped > 0)
             {
-                System.Diagnostics.Debug.WriteLine(
-                    $"[FrameDiagnostics] Write failed: {ex.Message}");
+                message = $"已合并或跳过 {_skipped} 条日志{Environment.NewLine}" + message;
+                _skipped = 0;
+            }
+            PendingLogs.Enqueue(message);
+            if (_writing)
+                return;
+            _writing = true;
+            ThreadPool.QueueUserWorkItem(_ => WriteLogs());
+        }
+
+        private static void WriteLogs()
+        {
+            var utf8 = new UTF8Encoding(false);
+            while (true)
+            {
+                string message;
+                lock (SyncRoot)
+                {
+                    if (PendingLogs.Count == 0)
+                    {
+                        _writing = false;
+                        Monitor.PulseAll(SyncRoot);
+                        return;
+                    }
+                    message = PendingLogs.Dequeue();
+                }
+
+                try
+                {
+                    var log = new FileInfo(LogPath);
+                    if (log.Exists && log.Length + utf8.GetByteCount(message) > MaxLogBytes)
+                    {
+                        File.Delete(LogPath + "." + (MaxLogFiles - 1));
+                        for (int i = MaxLogFiles - 2; i >= 1; i--)
+                        {
+                            string previous = LogPath + "." + i;
+                            if (File.Exists(previous))
+                                File.Move(previous, LogPath + "." + (i + 1));
+                        }
+                        File.Move(LogPath, LogPath + ".1");
+                    }
+                    File.AppendAllText(LogPath, message, utf8);
+                }
+                catch (Exception ex)
+                {
+                    System.Diagnostics.Debug.WriteLine($"[FrameDiagnostics] Write failed: {ex.Message}");
+                    Thread.Sleep(250);
+                }
+            }
+        }
+
+        internal static void Flush()
+        {
+            lock (SyncRoot)
+            {
+                if (_writing)
+                    Monitor.Wait(SyncRoot, 500);
             }
         }
 
         private static void Reset()
         {
+            NetworkSamples.Clear();
+            _sentBytes = 0;
+            _replacements = 0;
             CaptureSamples.Clear();
             SendSamples.Clear();
             _acquireSamples.Clear();

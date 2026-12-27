@@ -1,6 +1,7 @@
 using System;
 using System.Collections.Concurrent;
 using System.IO;
+using System.Collections.Generic;
 using System.Threading;
 using System.Windows;
 using System.Windows.Input;
@@ -13,7 +14,7 @@ namespace LocalRemoteDesktop
     public partial class ClientWindow : Window
     {
         private RemoteClient _client;
-        private bool _isConnected;
+        private volatile bool _isConnected;
         private bool _isFullscreen = true;
         private System.Windows.Forms.Screen _screen;
         private int _remoteWidth, _remoteHeight; // 远程桌面分辨率
@@ -31,10 +32,8 @@ namespace LocalRemoteDesktop
         private long _statsWindowStartTicks; // Stopwatch ticks，避免 DateTime 时钟跳变
         private System.Windows.Threading.DispatcherTimer _statsTimer;
         private System.Windows.Threading.DispatcherTimer _hideStatsTimer;
-        private System.Windows.Threading.DispatcherTimer _heartbeatTimer;
         private System.Diagnostics.Stopwatch _latencyWatch = new System.Diagnostics.Stopwatch();
         private long _roundTripMilliseconds;
-        private long _lastHeartbeatSentAt; // 上次心跳发送时 Stopwatch ticks
 
         // 解码：整屏可替换待处理画面，增量必须按顺序合成
         private readonly object _pendingFrameLock = new object();
@@ -45,6 +44,7 @@ namespace LocalRemoteDesktop
         private volatile bool _hasReceivedFrame;
         private int _hasReportedFrameError;
         private int _screenVersion;
+        private int _incomingWidth, _incomingHeight;
         private int _needsFullFrame;
 
         public ClientWindow(string host, int port)
@@ -79,28 +79,11 @@ namespace LocalRemoteDesktop
                     ShowStatsBar();
             };
 
-            // 心跳定时器：每 2 秒发一次，测量往返延迟（RTT）
             _latencyWatch.Start();
             _statsWindowStartTicks = _latencyWatch.ElapsedTicks;
-            _heartbeatTimer = new System.Windows.Threading.DispatcherTimer
-            {
-                Interval = TimeSpan.FromSeconds(2)
-            };
-            _heartbeatTimer.Tick += (s, e) =>
-            {
-                if (_isConnected)
-                {
-                    // 补图失败时随心跳重试，避免连续坏帧引起请求风暴。
-                    if (Volatile.Read(ref _needsFullFrame) != 0)
-                        _client?.QueueCommand(new ProtocolFrame(FrameType.RequestFullFrame, Array.Empty<byte>()));
 
-                    _lastHeartbeatSentAt = _latencyWatch.ElapsedTicks;
-                    // payload: 8 字节 Stopwatch ticks
-                    var ts = BitConverter.GetBytes(_lastHeartbeatSentAt);
-                    _client?.QueueCommand(new ProtocolFrame(FrameType.Heartbeat, ts));
-                }
-            };
-            _heartbeatTimer.Start();
+            _clipboard = new ClipboardWorker(GetClipboardSession,
+                (session, bytes) => _client?.QueueCommand(new ProtocolFrame(FrameType.ClipboardText, bytes)));
 
             _fileTransferThread = new Thread(FileTransferLoop)
             {
@@ -162,6 +145,7 @@ namespace LocalRemoteDesktop
             {
                 FrameDiagnostics.RecordEvent($"控制端 {App.DisplayVersion} 开始连接");
                 _client = new RemoteClient();
+                _client.ReceiveImage = OnFrameReceived;
                 _client.FrameReceived += OnFrameReceived;
                 _client.Disconnected += OnDisconnected;
 
@@ -185,9 +169,6 @@ namespace LocalRemoteDesktop
                         StatusText.Text = "已连接 — 正在接收画面";
                         StatusText.Visibility = Visibility.Visible;
                     });
-
-                    // 启动剪贴板同步（每 500ms 检测一次）
-                    StartClipboardSync();
                 }
                 else
                 {
@@ -217,7 +198,14 @@ namespace LocalRemoteDesktop
         private void OnFrameReceived(ProtocolFrame frame)
         {
             // 带宽统计包含所有入站帧，画面帧率只计成功写入画布的帧。
-            Interlocked.Add(ref _bytesReceived, frame.Payload?.Length ?? 0);
+            Interlocked.Add(ref _bytesReceived, frame.PayloadLength);
+            frame = frame.OpenFileMessage(out int transferId);
+            if (frame.Type == FrameType.FileAccept || frame.Type == FrameType.FileReject ||
+                frame.Type == FrameType.FileTransferResult)
+            {
+                if (transferId != Volatile.Read(ref _activeTransferId) || _isClosing)
+                    return;
+            }
 
             switch (frame.Type)
             {
@@ -227,7 +215,7 @@ namespace LocalRemoteDesktop
 
                 case FrameType.TileImage:
                     if (Interlocked.Increment(ref _receivedImageCount) == 1)
-                        FrameDiagnostics.RecordEvent($"控制端收到首个图像包，{frame.Payload.Length} 字节");
+                        FrameDiagnostics.RecordEvent($"控制端收到首个图像包，{frame.PayloadLength} 字节");
                     HandleTileImage(frame);
                     break;
 
@@ -260,7 +248,9 @@ namespace LocalRemoteDesktop
                     if (frame.Payload.Length >= 8)
                     {
                         long sentTicks = BitConverter.ToInt64(frame.Payload, 0);
-                        long rttTicks = _latencyWatch.ElapsedTicks - sentTicks;
+                        long rttTicks = System.Diagnostics.Stopwatch.GetTimestamp() - sentTicks;
+                        if (Volatile.Read(ref _needsFullFrame) != 0)
+                            _client?.QueueCommand(new ProtocolFrame(FrameType.RequestFullFrame, Array.Empty<byte>()));
                         if (rttTicks < 0)
                             break;
                         _roundTripMilliseconds = rttTicks * 1000 / System.Diagnostics.Stopwatch.Frequency;
@@ -268,7 +258,7 @@ namespace LocalRemoteDesktop
                     break;
 
                 case FrameType.ClipboardText:
-                    ReceiveClipboard(frame);
+                    _clipboard?.Receive(frame.Payload);
                     break;
             }
         }
@@ -291,57 +281,72 @@ namespace LocalRemoteDesktop
         /// </summary>
         private void HandleTileImage(ProtocolFrame frame)
         {
-            if (_isClosing)
-                return;
-
-            var payload = frame.Payload;
-            bool isFullFrame = true;
-            TileFrame pending;
-            if (HasJpegHeader(payload, 0))
+            bool queued = false;
+            try
             {
-                pending = new TileFrame(_screenVersion, 0, 0, _remoteWidth, _remoteHeight, payload);
-            }
-            else if (HasJpegHeader(payload, ProtocolFrame.TileHeaderSize))
-            {
-                var tile = ProtocolFrame.ParseTile(payload);
-                if (tile.w <= 0 || tile.h <= 0)
+                int length = frame.PayloadLength;
+                var bytes = frame.Payload;
+                int offset = 0;
+                int x = 0, y = 0, width = _incomingWidth, height = _incomingHeight;
+                if (!HasJpegHeader(bytes, length, 0))
                 {
-                    ReportFirstFrameError("画面区域尺寸无效");
-                    return;
+                    offset = ProtocolFrame.TileHeaderSize;
+                    if (!HasJpegHeader(bytes, length, offset))
+                    {
+                        ReportFirstFrameError("无法识别画面格式，请检查两端版本");
+                        return;
+                    }
+                    x = BitConverter.ToUInt16(bytes, 0);
+                    y = BitConverter.ToUInt16(bytes, 2);
+                    width = BitConverter.ToUInt16(bytes, 4);
+                    height = BitConverter.ToUInt16(bytes, 6);
+                    if (width == 0 || height == 0)
+                    {
+                        ReportFirstFrameError("画面区域尺寸无效");
+                        return;
+                    }
                 }
 
-                isFullFrame = tile.x == 0 && tile.y == 0 && tile.w == _remoteWidth && tile.h == _remoteHeight;
-                pending = new TileFrame(_screenVersion, tile.x, tile.y, tile.w, tile.h, tile.jpeg);
+                bool full = x == 0 && y == 0 && width == _incomingWidth && height == _incomingHeight;
+                var pending = new TileFrame(_screenVersion, x, y, width, height, bytes)
+                {
+                    Owner = frame,
+                    Offset = offset,
+                    Count = length - offset
+                };
+
+                lock (_pendingFrameLock)
+                {
+                    // UI 长时间忙时不能堵住网络心跳。缺失增量后请求整屏恢复。
+                    if (!full && _pendingFrame != null)
+                        Monitor.Wait(_pendingFrameLock, 100);
+                    if (_isClosing)
+                        return;
+                    if (!full && _pendingFrame != null)
+                    {
+                        ReportFirstFrameError("解码积压，重新请求底图");
+                        return;
+                    }
+                    _pendingFrame?.Owner?.ReleaseImage();
+                    _pendingFrame = pending;
+                    queued = true;
+                    if (_isDecodingFrame)
+                        return;
+                    _isDecodingFrame = true;
+                }
+                ThreadPool.QueueUserWorkItem(_ => DecodePendingFrames());
             }
-            else
+            finally
             {
-                ReportFirstFrameError("无法识别画面格式，请检查两端版本");
-                return;
+                if (!queued)
+                    frame.ReleaseImage();
             }
-
-            lock (_pendingFrameLock)
-            {
-                // 局部更新必须有完整底图，不能让随后到达的小块覆盖尚未解码的首帧。
-                while (!isFullFrame && _pendingFrame != null && !_isClosing)
-                    Monitor.Wait(_pendingFrameLock, 100);
-
-                if (_isClosing)
-                    return;
-
-                _pendingFrame = pending;
-                if (_isDecodingFrame)
-                    return;
-                _isDecodingFrame = true;
-            }
-
-            ThreadPool.QueueUserWorkItem(_ => DecodePendingFrames());
         }
 
-        private static bool HasJpegHeader(byte[] payload, int offset)
+        private static bool HasJpegHeader(byte[] payload, int length, int offset)
         {
-            // JPEG 以 SOI (FF D8) 开始，后面紧跟下一个标记的 FF。
-            return payload != null && payload.Length >= offset + 3 &&
-                payload[offset] == 0xFF && payload[offset + 1] == 0xD8 && payload[offset + 2] == 0xFF;
+            return length >= offset + 3 && payload[offset] == 0xFF &&
+                payload[offset + 1] == 0xD8 && payload[offset + 2] == 0xFF;
         }
 
         private void ReportFirstFrameError(string message)
@@ -383,6 +388,10 @@ namespace LocalRemoteDesktop
                     if (!_isClosing && pending.Version == Volatile.Read(ref _screenVersion))
                         ReportFirstFrameError($"画面处理失败：{ex.Message}");
                 }
+                finally
+                {
+                    pending.Owner?.ReleaseImage();
+                }
             }
         }
 
@@ -396,6 +405,7 @@ namespace LocalRemoteDesktop
                 X = x;
                 Y = y;
                 Jpeg = jpeg;
+                Count = jpeg.Length;
             }
 
             public int Version { get; }
@@ -404,16 +414,20 @@ namespace LocalRemoteDesktop
             public int X { get; }
             public int Y { get; }
             public byte[] Jpeg { get; }
+            internal ProtocolFrame Owner;
+            internal int Offset;
+            internal int Count;
         }
 
         private void DecodeAndDisplay(TileFrame tile)
         {
             int width, height;
-            using (var stream = new MemoryStream(tile.Jpeg, false))
+            using (var stream = new MemoryStream(tile.Jpeg, tile.Offset, tile.Count, false))
             {
                 var decoder = new System.Windows.Media.Imaging.JpegBitmapDecoder(
                     stream, System.Windows.Media.Imaging.BitmapCreateOptions.None,
-                    System.Windows.Media.Imaging.BitmapCacheOption.OnLoad);
+                    // 在流存活期间完成 CopyPixels，避免 WPF 为每帧保留一份整屏原生缓存。
+                    System.Windows.Media.Imaging.BitmapCacheOption.None);
                 System.Windows.Media.Imaging.BitmapSource bitmap = decoder.Frames[0];
                 if (bitmap.Format != System.Windows.Media.PixelFormats.Bgr32)
                 {
@@ -437,7 +451,7 @@ namespace LocalRemoteDesktop
 
             if (!_hasReceivedFrame)
             {
-                FrameDiagnostics.RecordEvent($"控制端首帧解码 {width}x{height}，JPEG {tile.Jpeg.Length} 字节，" +
+                FrameDiagnostics.RecordEvent($"控制端首帧解码 {width}x{height}，JPEG {tile.Count} 字节，" +
                     FrameDiagnostics.DescribePixels(_decodedPixels, width, height));
             }
 
@@ -498,7 +512,11 @@ namespace LocalRemoteDesktop
             _isConnected = false;
             Interlocked.Increment(ref _screenVersion);
             lock (_pendingFrameLock)
+            {
+                _pendingFrame?.Owner?.ReleaseImage();
                 _pendingFrame = null;
+                Monitor.PulseAll(_pendingFrameLock);
+            }
             FrameDiagnostics.RecordEvent($"控制端断开，收图 {Interlocked.Read(ref _receivedImageCount)}，" +
                 $"已显示 {Interlocked.Read(ref _totalDisplayed)}");
             SetFileReply(FileReplyKind.Failed, "连接已断开");
@@ -548,21 +566,33 @@ namespace LocalRemoteDesktop
             int h = BitConverter.ToUInt16(frame.Payload, 2);
             if (w <= 0 || h <= 0) return;
 
-            if (_isClosing || (w == _remoteWidth && h == _remoteHeight))
+            if (_isClosing || (w == _incomingWidth && h == _incomingHeight))
                 return;
 
             lock (_pendingFrameLock)
-                _pendingFrame = null;
-
-            // 在界面线程串行切换尺寸和画布。返回后接收线程才能给新帧编号。
-            Dispatcher.Invoke(() =>
             {
-                Interlocked.Increment(ref _screenVersion);
+                _pendingFrame?.Owner?.ReleaseImage();
+                _pendingFrame = null;
+                Monitor.PulseAll(_pendingFrameLock);
+            }
+
+            // 接收线程直接切换编号，不因 UI 忙而阻塞后续心跳。重建优先于 Render 写图。
+            int version = Interlocked.Increment(ref _screenVersion);
+            _incomingWidth = w;
+            _incomingHeight = h;
+            Action resize = () =>
+            {
+                if (_isClosing || version != _screenVersion)
+                    return;
                 _remoteWidth = w;
                 _remoteHeight = h;
                 _canvas = null;
                 RemoteImage.Source = null;
-            });
+            };
+            if (Dispatcher.CheckAccess())
+                resize();
+            else
+                Dispatcher.BeginInvoke(System.Windows.Threading.DispatcherPriority.Send, resize);
             FrameDiagnostics.RecordEvent($"控制端收到分辨率 {w}x{h}");
         }
 
@@ -632,85 +662,13 @@ namespace LocalRemoteDesktop
 
         #region 剪贴板同步
 
-        private string _lastClipboardText;
-        private System.Windows.Threading.DispatcherTimer _clipboardTimer;
+        private readonly ClipboardWorker _clipboard;
 
-        private void StartClipboardSync()
+        private long GetClipboardSession()
         {
-            _clipboardTimer = new System.Windows.Threading.DispatcherTimer
-            {
-                Interval = TimeSpan.FromMilliseconds(500)
-            };
-            _clipboardTimer.Tick += PollClipboard;
-            _clipboardTimer.Start();
-        }
-
-        private void PollClipboard(object sender, EventArgs e)
-        {
-            if (!_isConnected) return;
-            // 未授权剪贴板时连本机剪贴板都不读，避免无谓占用。
-            if (_client == null ||
-                (_client.Permissions & SessionPermissions.SyncClipboard) == 0)
-            {
-                return;
-            }
-
-            try
-            {
-                string text;
-                if (ClipboardHelper.TryGetText(out text))
-                {
-                    if (!string.IsNullOrEmpty(text) && text != _lastClipboardText)
-                    {
-                        _lastClipboardText = text;
-                        var payload = System.Text.Encoding.UTF8.GetBytes(text);
-                        _client?.QueueCommand(new ProtocolFrame(FrameType.ClipboardText, payload));
-                    }
-                }
-            }
-            catch (Exception ex)
-            {
-                System.Diagnostics.Debug.WriteLine($"读取剪贴板失败：{ex.Message}");
-            }
-        }
-
-        private void ReceiveClipboard(ProtocolFrame frame)
-        {
-            if (_client == null ||
-                (_client.Permissions & SessionPermissions.SyncClipboard) == 0)
-            {
-                return;
-            }
-
-            try
-            {
-                var text = System.Text.Encoding.UTF8.GetString(frame.Payload);
-                if (string.IsNullOrEmpty(text) || text == _lastClipboardText)
-                    return;
-
-                Dispatcher.BeginInvoke(new Action(() =>
-                {
-                    if (_isClosing || text == _lastClipboardText)
-                        return;
-
-                    if (ClipboardHelper.TrySetText(text))
-                        _lastClipboardText = text;
-                }));
-            }
-            catch (Exception ex)
-            {
-                System.Diagnostics.Debug.WriteLine($"同步剪贴板失败：{ex.Message}");
-            }
-        }
-
-        private void StopClipboardSync()
-        {
-            if (_clipboardTimer != null)
-            {
-                _clipboardTimer.Stop();
-                _clipboardTimer.Tick -= PollClipboard;
-            }
-            _clipboardTimer = null;
+            if (_isClosing || !_isConnected || _client == null)
+                return 0;
+            return (_client.Permissions & SessionPermissions.SyncClipboard) != 0 ? 1 : 0;
         }
 
         #endregion
@@ -735,12 +693,21 @@ namespace LocalRemoteDesktop
         }
 
         private readonly BlockingCollection<FileTransferItem> _fileQueue =
-            new BlockingCollection<FileTransferItem>();
+            new BlockingCollection<FileTransferItem>(256);
         private readonly CancellationTokenSource _fileTransferCancellation =
             new CancellationTokenSource();
-        private readonly AutoResetEvent _fileReplyEvent = new AutoResetEvent(false);
+        private int _activeTransferId = -1;
+        private int _nextTransferId;
+        private string _pendingStatus;
+        private int _statusPosted;
+        private const int FileChunkBytes = 64 * 1024;
+        private const int FileBytesPerSecond = 16 * 1024 * 1024;
+        private readonly byte[] _fileBuffer = new byte[FileChunkBytes];
         private readonly object _fileReplyLock = new object();
         private Thread _fileTransferThread;
+        private readonly object _fileLifetime = new object();
+        private bool _fileWorkerExited;
+        private bool _fileStopRequested;
         private FileReplyKind _fileReplyKind;
         private string _fileReplyMessage;
 
@@ -775,29 +742,26 @@ namespace LocalRemoteDesktop
             if (dialog.ShowDialog() == true)
             {
                 foreach (var file in dialog.FileNames)
-                    QueueFile(file, Path.GetFileName(file), false);
+                    SendFile(file);
             }
         }
 
         private void SendFile(string filePath)
         {
-            QueueFile(filePath, Path.GetFileName(filePath), false);
-        }
-
-        private void QueueFile(string filePath, string relativePath, bool isFolderFile)
-        {
-            if (_isClosing || !File.Exists(filePath))
+            string relativePath = Path.GetFileName(filePath);
+            if (_isClosing || !_isConnected)
                 return;
 
             var item = new FileTransferItem
             {
                 FilePath = filePath,
-                RelativePath = relativePath,
-                IsFolderFile = isFolderFile
+                RelativePath = relativePath
             };
 
             if (_fileQueue.TryAdd(item))
                 SetFileStatus($"已排队: {relativePath}（队列 {_fileQueue.Count}）");
+            else
+                SetFileStatus("文件队列已满，未加入：" + relativePath);
         }
 
         private void FileTransferLoop()
@@ -810,11 +774,34 @@ namespace LocalRemoteDesktop
                     if (_fileTransferCancellation.IsCancellationRequested)
                         break;
 
-                    TransferFile(item);
+                    if (!_isConnected)
+                        break;
+                    if (Directory.Exists(item.FilePath))
+                        SendFolder(item.FilePath);
+                    else
+                        TransferFile(item);
                 }
             }
-            catch (OperationCanceledException)
+            catch (OperationCanceledException) when (_fileTransferCancellation.IsCancellationRequested)
             {
+                // 正常关窗取消。
+            }
+            catch (Exception ex)
+            {
+                FrameDiagnostics.RecordEvent("文件队列异常：" + ex.Message);
+                SetFileStatus("文件队列已停止，请重新连接");
+            }
+            finally
+            {
+                lock (_fileLifetime)
+                {
+                    _fileWorkerExited = true;
+                    if (_fileStopRequested)
+                    {
+                        _fileQueue.Dispose();
+                        _fileTransferCancellation.Dispose();
+                    }
+                }
             }
         }
 
@@ -838,9 +825,11 @@ namespace LocalRemoteDesktop
                 requestPayload[8] = item.IsFolderFile ? (byte)1 : (byte)0;
                 Buffer.BlockCopy(pathBytes, 0, requestPayload, 9, pathBytes.Length);
 
+                int id = _client.SupportsFileIds ? ++_nextTransferId : 0;
+                Volatile.Write(ref _activeTransferId, id);
                 ResetFileReply();
                 SetFileStatus($"请求发送: {item.RelativePath} ({FormatSize(fileInfo.Length)})");
-                _client?.Send(new ProtocolFrame(FrameType.FileRequest, requestPayload));
+                _client?.Send(ProtocolFrame.ForFile(FrameType.FileRequest, id, requestPayload));
 
                 string replyMessage;
                 var reply = WaitForFileReply(false, 15000, out replyMessage);
@@ -853,13 +842,14 @@ namespace LocalRemoteDesktop
                 requestAccepted = true;
                 SetFileStatus($"发送: {item.RelativePath} 0%");
 
-                const int chunkSize = 256 * 1024;
+                var pace = System.Diagnostics.Stopwatch.StartNew();
+                long lastProgress = 0;
                 long totalSent = 0;
-                var buffer = new byte[chunkSize];
+                var buffer = _fileBuffer;
                 var sequence = 0;
 
                 using (var stream = new FileStream(item.FilePath, FileMode.Open, FileAccess.Read,
-                    FileShare.Read, chunkSize, FileOptions.SequentialScan))
+                    FileShare.Read, FileChunkBytes, FileOptions.SequentialScan))
                 {
                     while (true)
                     {
@@ -874,13 +864,19 @@ namespace LocalRemoteDesktop
                         var payload = new byte[4 + read];
                         Buffer.BlockCopy(BitConverter.GetBytes(sequence++), 0, payload, 0, 4);
                         Buffer.BlockCopy(buffer, 0, payload, 4, read);
-                        _client?.Send(new ProtocolFrame(FrameType.FileData, payload));
+                        _client?.Send(ProtocolFrame.ForFile(FrameType.FileData, id, payload));
                         totalSent += read;
 
-                        var progress = fileInfo.Length == 0
-                            ? 100
-                            : (int)(totalSent * 100 / fileInfo.Length);
-                        SetFileStatus($"发送: {item.RelativePath} {progress}%");
+                        // 每个小块之间给交互命令留出发送机会。限速等待可随关窗立即取消。
+                        long delay = totalSent * 1000 / FileBytesPerSecond - pace.ElapsedMilliseconds;
+                        if (delay > 0 && _fileTransferCancellation.Token.WaitHandle.WaitOne((int)delay))
+                            _fileTransferCancellation.Token.ThrowIfCancellationRequested();
+                        if (pace.ElapsedMilliseconds - lastProgress >= 150)
+                        {
+                            lastProgress = pace.ElapsedMilliseconds;
+                            long progress = totalSent * 100 / Math.Max(1, fileInfo.Length);
+                            SetFileStatus($"发送: {item.RelativePath} {progress}%");
+                        }
 
                         FileReplyKind currentReply;
                         lock (_fileReplyLock)
@@ -891,7 +887,7 @@ namespace LocalRemoteDesktop
                     }
                 }
 
-                _client?.Send(new ProtocolFrame(FrameType.FileEnd, Array.Empty<byte>()));
+                _client?.Send(ProtocolFrame.ForFile(FrameType.FileEnd, id, Array.Empty<byte>()));
                 endSent = true;
 
                 reply = WaitForFileReply(true, 30000, out replyMessage);
@@ -906,8 +902,9 @@ namespace LocalRemoteDesktop
                     SetFileStatus($"发送失败: {item.RelativePath}（{ReplyText(reply, replyMessage)}）");
                 }
             }
-            catch (OperationCanceledException)
+            catch (OperationCanceledException) when (_fileTransferCancellation.IsCancellationRequested)
             {
+                // 正常关闭窗口。
             }
             catch (Exception ex)
             {
@@ -915,12 +912,10 @@ namespace LocalRemoteDesktop
             }
             finally
             {
-                // 本地读取中途失败时也发送结束帧，让服务端校验失败并清理临时文件。
-                if (requestAccepted && !endSent && _isConnected &&
-                    !_fileTransferCancellation.IsCancellationRequested)
-                {
-                    _client?.Send(new ProtocolFrame(FrameType.FileEnd, Array.Empty<byte>()));
-                }
+                // 本地读取失败时不能把半截内容标成结束，也不能把清理回执留给下一笔。
+                if (requestAccepted && !endSent && _isConnected && !_isClosing)
+                    _client.EndUncertainTransfer();
+                Volatile.Write(ref _activeTransferId, -1);
             }
         }
 
@@ -931,10 +926,6 @@ namespace LocalRemoteDesktop
                 _fileReplyKind = FileReplyKind.None;
                 _fileReplyMessage = null;
             }
-
-            while (_fileReplyEvent.WaitOne(0))
-            {
-            }
         }
 
         private void SetFileReply(FileReplyKind kind, string message)
@@ -943,8 +934,8 @@ namespace LocalRemoteDesktop
             {
                 _fileReplyKind = kind;
                 _fileReplyMessage = message;
+                Monitor.PulseAll(_fileReplyLock);
             }
-            _fileReplyEvent.Set();
         }
 
         private FileReplyKind WaitForFileReply(bool waitForCompletion, int timeoutMilliseconds,
@@ -975,12 +966,20 @@ namespace LocalRemoteDesktop
                 var remaining = timeoutMilliseconds - (int)stopwatch.ElapsedMilliseconds;
                 if (remaining <= 0)
                     break;
-                _fileReplyEvent.WaitOne(Math.Min(remaining, 250));
+                lock (_fileReplyLock)
+                {
+                    if (_fileReplyKind == kind)
+                        Monitor.Wait(_fileReplyLock, Math.Min(remaining, 250));
+                }
             }
 
+            // 超时不能证明对方没有接收或落盘，尤其旧协议没有编号。停止后续任务，禁止自动重发。
+            Volatile.Write(ref _activeTransferId, -1);
+            if (!_isClosing && _isConnected)
+                _client.EndUncertainTransfer();
             message = _fileTransferCancellation.IsCancellationRequested
                 ? "传输已取消"
-                : "等待服务端响应超时";
+                : "等待服务端响应超时，结果不确定，请核对对端文件";
             return FileReplyKind.TimedOut;
         }
 
@@ -1004,8 +1003,9 @@ namespace LocalRemoteDesktop
                 var message = System.Text.Encoding.UTF8.GetString(payload);
                 return string.IsNullOrWhiteSpace(message) ? fallback : message;
             }
-            catch
+            catch (Exception ex)
             {
+                FrameDiagnostics.RecordEvent("读取文件回复失败：" + ex.Message);
                 return fallback;
             }
         }
@@ -1014,7 +1014,14 @@ namespace LocalRemoteDesktop
         {
             if (_isClosing || Dispatcher.HasShutdownStarted)
                 return;
-            Dispatcher.BeginInvoke(new Action(() => FileStatusText.Text = text));
+            Interlocked.Exchange(ref _pendingStatus, text);
+            if (Interlocked.Exchange(ref _statusPosted, 1) != 0)
+                return;
+            Dispatcher.BeginInvoke(new Action(() =>
+            {
+                Interlocked.Exchange(ref _statusPosted, 0);
+                FileStatusText.Text = _pendingStatus;
+            }));
         }
 
         private void SendFolder(string folderPath)
@@ -1022,13 +1029,39 @@ namespace LocalRemoteDesktop
             var folderName = Path.GetFileName(folderPath);
             if (string.IsNullOrEmpty(folderName)) folderName = "files";
 
-            var allFiles = Directory.GetFiles(folderPath, "*.*", SearchOption.AllDirectories);
-            foreach (var file in allFiles)
+            // 每次只枚举一个目录，文件直接由当前后台线程发送，不往自身队列塞任务。
+            var directories = new Stack<string>();
+            directories.Push(folderPath);
+            while (directories.Count > 0 && _isConnected && !_isClosing)
             {
-                // 计算相对路径（含文件夹名）
-                var relativePath = folderName + "\\" +
-                    file.Substring(folderPath.Length).TrimStart('\\', '/');
-                QueueFile(file, relativePath, true);
+                string current = directories.Pop();
+                try
+                {
+                    foreach (string path in Directory.EnumerateFileSystemEntries(current))
+                    {
+                        if (!_isConnected || _isClosing)
+                            return;
+                        var attributes = File.GetAttributes(path);
+                        if ((attributes & FileAttributes.ReparsePoint) != 0)
+                            continue;
+                        if ((attributes & FileAttributes.Directory) != 0)
+                        {
+                            directories.Push(path);
+                            continue;
+                        }
+                        TransferFile(new FileTransferItem
+                        {
+                            FilePath = path,
+                            RelativePath = Path.Combine(folderName, path.Substring(folderPath.Length).TrimStart('\\')),
+                            IsFolderFile = true
+                        });
+                    }
+                }
+                catch (Exception ex) when (ex is IOException || ex is UnauthorizedAccessException)
+                {
+                    FrameDiagnostics.RecordEvent("目录枚举失败：" + ex.Message);
+                    SetFileStatus("无法完整读取目录：" + current);
+                }
             }
         }
 
@@ -1228,10 +1261,7 @@ namespace LocalRemoteDesktop
                 {
                     foreach (var path in files)
                     {
-                        if (Directory.Exists(path))
-                            SendFolder(path);
-                        else if (File.Exists(path))
-                            SendFile(path);
+                        SendFile(path);
                     }
                 }
             }
@@ -1244,18 +1274,31 @@ namespace LocalRemoteDesktop
             _isClosing = true;
             _isConnected = false;
             lock (_pendingFrameLock)
+            {
+                _pendingFrame?.Owner?.ReleaseImage();
+                _pendingFrame = null;
                 Monitor.PulseAll(_pendingFrameLock);
+            }
 
             _statsTimer?.Stop();
             if (_statsTimer != null)
                 _statsTimer.Tick -= UpdateStats;
-            _heartbeatTimer?.Stop();
             _hideStatsTimer?.Stop();
-            StopClipboardSync();
+            _clipboard.Dispose();
             _latencyWatch.Stop();
 
-            _fileTransferCancellation.Cancel();
-            _fileQueue.CompleteAdding();
+            // 关闭与线程退出可能任意一个先完成，由最后完成的一方释放资源。
+            lock (_fileLifetime)
+            {
+                _fileStopRequested = true;
+                _fileTransferCancellation.Cancel();
+                _fileQueue.CompleteAdding();
+                if (_fileWorkerExited)
+                {
+                    _fileQueue.Dispose();
+                    _fileTransferCancellation.Dispose();
+                }
+            }
             SetFileReply(FileReplyKind.Failed, "窗口已关闭");
 
             if (_client != null)
@@ -1265,8 +1308,8 @@ namespace LocalRemoteDesktop
                 _client.Dispose();
             }
 
-            if (_fileTransferThread != null && _fileTransferThread.IsAlive)
-                _fileTransferThread.Join(500);
+            if (!_fileTransferThread.Join(500))
+                FrameDiagnostics.RecordEvent("文件线程仍在退出，延后释放队列");
         }
     }
 }

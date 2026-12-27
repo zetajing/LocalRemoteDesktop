@@ -25,7 +25,15 @@ namespace LocalRemoteDesktop.Network
         private SessionPermissions _permissions = SessionPermissions.None;
         private bool _running;
         private bool _disposed;
-        private int _disconnectSignaled;
+        private const int MaxCommandBytes = 4 * 1024 * 1024;
+        private const int HeartbeatIntervalMs = 2000;
+        private const int ConnectTimeoutMs = 10000;
+        private int _queuedBytes;
+        private Timer _heartbeat;
+        private long _lastPong;
+        private TcpClient _connecting;
+        internal bool SupportsFileIds { get; private set; }
+        internal Action<ProtocolFrame> ReceiveImage { get; set; }
 
         public event Action<ProtocolFrame> FrameReceived;
         public event Action Disconnected;
@@ -83,7 +91,20 @@ namespace LocalRemoteDesktop.Network
                         SendTimeout = 5000,
                         NoDelay = true
                     };
-                    client.Connect(host, port);
+                    lock (_stateLock)
+                    {
+                        if (_disposed)
+                            throw new ObjectDisposedException(nameof(RemoteClient));
+                        _connecting = client;
+                    }
+
+                    var pending = client.BeginConnect(host, port, null, null);
+                    using (var ready = pending.AsyncWaitHandle)
+                    {
+                        if (!ready.WaitOne(ConnectTimeoutMs))
+                            throw new TimeoutException("连接远程电脑超时");
+                        client.EndConnect(pending);
+                    }
                     RemoteAddress = ((IPEndPoint)client.Client.RemoteEndPoint).Address.ToString();
                     stream = client.GetStream();
 
@@ -98,13 +119,17 @@ namespace LocalRemoteDesktop.Network
                         if (_disposed)
                             throw new ObjectDisposedException(nameof(RemoteClient));
 
+                        _connecting = null;
                         _client = client;
+                        _queuedBytes = 0;
+                        SupportsFileIds = false;
                         _stream = stream;
                         _commands.Clear();
                         _isSendingCommands = false;
                         _permissions = SessionPermissions.None;
                         _running = true;
-                        Interlocked.Exchange(ref _disconnectSignaled, 0);
+                        _lastPong = System.Diagnostics.Stopwatch.GetTimestamp();
+                        _heartbeat = new Timer(CheckHeartbeat, client, HeartbeatIntervalMs, HeartbeatIntervalMs);
                         ownershipTransferred = true;
                     }
 
@@ -125,6 +150,9 @@ namespace LocalRemoteDesktop.Network
                     System.Diagnostics.Debug.WriteLine(
                         $"[RemoteClient] Connect failed: {ex.Message}");
 
+                    lock (_stateLock)
+                        _connecting = null;
+
                     if (!ownershipTransferred)
                     {
                         stream?.Close();
@@ -135,23 +163,56 @@ namespace LocalRemoteDesktop.Network
             }
         }
 
+        // UI 停顿时仍要保活。即使视频一直到达，也要能识别对端不再处理输入的情况。
+        private void CheckHeartbeat(object state)
+        {
+            var client = (TcpClient)state;
+            long now = System.Diagnostics.Stopwatch.GetTimestamp();
+            lock (_stateLock)
+            {
+                if (!_running || client != _client)
+                    return;
+            }
+
+            if (now - Interlocked.Read(ref _lastPong) > 30L * System.Diagnostics.Stopwatch.Frequency)
+            {
+                Utils.FrameDiagnostics.RecordEvent("控制端 30 秒无心跳应答，断开连接");
+                DisconnectConnection(client, true);
+                return;
+            }
+            Enqueue(new ProtocolFrame(FrameType.Heartbeat, BitConverter.GetBytes(now)), client);
+        }
+
         private void ReceiveLoop(TcpClient client, NetworkStream stream)
         {
             try
             {
+                var buffers = new FrameBuffers();
                 while (IsCurrentConnection(client))
                 {
-                    var frame = ProtocolFrame.ReadFrom(stream);
+                    var receiveImage = ReceiveImage;
+                    var frame = ProtocolFrame.ReadIncoming(stream, receiveImage == null ? null : buffers);
 
                     lock (_stateLock)
                     {
                         if (!_running || _client != client)
+                        {
+                            frame.ReleaseImage();
                             return;
+                        }
                         if (frame.Type == FrameType.SessionInfo)
+                        {
                             _permissions = ProtocolFrame.ParseSessionInfo(frame.Payload);
+                            SupportsFileIds = frame.Payload.Length > 1 && frame.Payload[1] == 1;
+                        }
+                        if (frame.Type == FrameType.Heartbeat && frame.Payload.Length == 8)
+                            _lastPong = System.Diagnostics.Stopwatch.GetTimestamp();
                     }
 
-                    FrameReceived?.Invoke(frame);
+                    if (frame.Type == FrameType.TileImage && receiveImage != null)
+                        receiveImage(frame);
+                    else
+                        FrameReceived?.Invoke(frame);
                 }
             }
             catch (Exception ex)
@@ -170,10 +231,15 @@ namespace LocalRemoteDesktop.Network
         /// <summary>界面只入队。仅合并相邻的鼠标移动，保留按下、释放和滚轮的先后顺序。</summary>
         internal void QueueCommand(ProtocolFrame frame)
         {
+            Enqueue(frame, null);
+        }
+
+        private void Enqueue(ProtocolFrame frame, TcpClient expected)
+        {
             TcpClient client;
             lock (_stateLock)
             {
-                if (!_running)
+                if (!_running || (expected != null && expected != _client))
                     return;
 
                 client = _client;
@@ -183,8 +249,10 @@ namespace LocalRemoteDesktop.Network
                     return;
                 }
 
-                if (_commands.Count < MaxQueuedCommands)
+                int bytes = frame.Payload.Length + 5;
+                if (_commands.Count < MaxQueuedCommands && bytes <= MaxCommandBytes - _queuedBytes)
                 {
+                    _queuedBytes += bytes;
                     _commands.AddLast(frame);
                     if (!_isSendingCommands)
                     {
@@ -212,10 +280,12 @@ namespace LocalRemoteDesktop.Network
                     if (_commands.Count == 0)
                     {
                         _isSendingCommands = false;
+                        Monitor.PulseAll(_stateLock);
                         return;
                     }
                     frame = _commands.First.Value;
                     _commands.RemoveFirst();
+                    _queuedBytes -= frame.Payload.Length + 5;
                 }
 
                 SendToClient(client, frame);
@@ -227,7 +297,12 @@ namespace LocalRemoteDesktop.Network
         {
             TcpClient client;
             lock (_stateLock)
+            {
                 client = _client;
+                // 文件分块之间优先让出发送通道，但持续输入不能饿死文件线程。
+                if (_isSendingCommands)
+                    Monitor.Wait(_stateLock, 20);
+            }
             SendToClient(client, frame);
         }
 
@@ -246,9 +321,7 @@ namespace LocalRemoteDesktop.Network
 
                 try
                 {
-                    var data = frame.Serialize();
-                    stream.Write(data, 0, data.Length);
-                    stream.Flush();
+                    frame.WriteTo(stream);
                 }
                 catch (Exception ex)
                 {
@@ -257,6 +330,15 @@ namespace LocalRemoteDesktop.Network
                     DisconnectConnection(client, true);
                 }
             }
+        }
+
+        internal void EndUncertainTransfer()
+        {
+            TcpClient client;
+            lock (_stateLock)
+                client = _client;
+            if (client != null)
+                DisconnectConnection(client, true);
         }
 
         public void Dispose()
@@ -270,6 +352,9 @@ namespace LocalRemoteDesktop.Network
                     return;
 
                 _disposed = true;
+                _connecting?.Close();
+                _heartbeat?.Dispose();
+                _heartbeat = null;
                 _running = false;
                 _permissions = SessionPermissions.None;
                 client = _client;
@@ -301,6 +386,8 @@ namespace LocalRemoteDesktop.Network
                 if (ReferenceEquals(_client, client))
                 {
                     wasCurrent = _running;
+                    _heartbeat?.Dispose();
+                    _heartbeat = null;
                     _running = false;
                     _permissions = SessionPermissions.None;
                     stream = _stream;
@@ -313,8 +400,7 @@ namespace LocalRemoteDesktop.Network
             stream?.Close();
             client?.Close();
 
-            if (notify && wasCurrent &&
-                Interlocked.Exchange(ref _disconnectSignaled, 1) == 0)
+            if (notify && wasCurrent)
             {
                 Disconnected?.Invoke();
             }

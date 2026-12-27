@@ -8,18 +8,7 @@ using System.Runtime.InteropServices;
 namespace LocalRemoteDesktop.Capture
 {
     /// <summary>
-    /// DXGI Desktop Duplication 屏幕捕获 + 全帧 JPEG 编码
-    ///
-    /// 核心改进 vs 旧版 GDI BitBlt 方案：
-    /// ┌─────────────────────┬──────────────┬─────────────────┐
-    /// │       项目          │  旧版 (GDI)   │  新版 (DXGI)     │
-    /// ├─────────────────────┼──────────────┼─────────────────┤
-    /// │ 截屏延迟            │ ~38ms         │ ~8ms             │
-    /// │ 变化检测            │ GetPixel 逐像素│ 全帧自动检测     │
-    /// │ 纹理拷贝            │ CPU 内存       │ GPU 显存         │
-    /// │ VSync 同步          │ 无            │ 自带             │
-    /// │ 编码方式            │ Tile JPEG     │ 全帧 JPEG        │
-    /// └─────────────────────┴──────────────┴─────────────────┘
+    /// DXGI 采集变化区域并编码 JPEG，初始化或连续采集失败时回退 GDI。
     /// </summary>
     public class ScreenCapture : IDisposable
     {
@@ -31,7 +20,10 @@ namespace LocalRemoteDesktop.Capture
 
         private int _monitorIndex;
         private int _jpegQuality;
-        private MemoryStream _reusableStream;
+        private int _captureErrors;
+        private const int MaxCaptureErrors = 3;
+        private const int GdiFrameIntervalMs = 67; // GDI 最多约 15 帧/秒
+        private long _lastGdiStart;
         private readonly object _captureLock = new object();
         private bool _disposed;
 
@@ -71,6 +63,7 @@ namespace LocalRemoteDesktop.Capture
             public int Width { get; set; }
             public int Height { get; set; }
             public byte[] JpegData { get; set; }
+            internal int JpegLength { get; set; }
         }
 
         public ScreenCapture(int jpegQuality = DefaultJpegQuality, int monitorIndex = 0)
@@ -99,8 +92,11 @@ namespace LocalRemoteDesktop.Capture
                 if (_jpegQuality == clamped)
                     return;
 
+                var replacement = new EncoderParameter(Encoder.Quality, (long)clamped);
+                var previous = _encoderParams.Param[0];
+                _encoderParams.Param[0] = replacement;
                 _jpegQuality = clamped;
-                _encoderParams.Param[0] = new EncoderParameter(Encoder.Quality, (long)_jpegQuality);
+                previous.Dispose();
             }
         }
 
@@ -129,25 +125,32 @@ namespace LocalRemoteDesktop.Capture
         /// </summary>
         public List<TileInfo> CaptureChangedTiles()
         {
-            return CaptureChangedTiles(out _, out _);
+            // 公开接口仍交给调用者独占的精确长度数组。
+            using (var output = new MemoryStream())
+            {
+                var tiles = CaptureChangedTiles(output, out _, out _);
+                if (tiles.Count != 0)
+                    tiles[0].JpegData = output.ToArray();
+                return tiles;
+            }
         }
 
         // 返回本次实际采集的尺寸，避免切屏后取到另一个显示器的分辨率。
-        internal List<TileInfo> CaptureChangedTiles(out int width, out int height)
+        internal List<TileInfo> CaptureChangedTiles(MemoryStream output, out int width, out int height)
         {
             width = 0;
             height = 0;
             var result = new List<TileInfo>();
-            if (_disposed) return result;
-
             lock (_captureLock)
             {
+                if (_disposed) return result;
+                output.SetLength(0);
                 // 1. 延迟初始化 DXGI
                 if (_dxgiCapture == null || !_dxgiCapture.Initialized)
                 {
                     DateTime now = DateTime.UtcNow;
                     if (now < _nextDxgiRetryUtc)
-                        return FallbackCapture(out width, out height);
+                        return FallbackCapture(output, out width, out height);
 
                     _dxgiCapture?.Dispose();
                     _dxgiCapture = new DXGICapture();
@@ -158,7 +161,7 @@ namespace LocalRemoteDesktop.Capture
                         _dxgiCapture.Dispose();
                         _dxgiCapture = null;
                         _nextDxgiRetryUtc = now.Add(DxgiRetryDelay);
-                        return FallbackCapture(out width, out height);
+                        return FallbackCapture(output, out width, out height);
                     }
 
                     _nextDxgiRetryUtc = DateTime.MinValue;
@@ -168,12 +171,27 @@ namespace LocalRemoteDesktop.Capture
                 if (!_dxgiCapture.TryAcquireNextFrame(_firstFrame,
                     out byte[] pixels, out bool sizeChanged, out SharpDX.Mathematics.Interop.RawRectangle dirtyRect))
                 {
+                    // 普通静止超时不触发重建。真正失败后重新取整屏，避免漏掉变化区域。
+                    if (_dxgiCapture.CaptureFailed)
+                    {
+                        _firstFrame = true;
+                        if (++_captureErrors >= MaxCaptureErrors)
+                        {
+                            _dxgiCapture.Dispose();
+                            _dxgiCapture = null;
+                            _captureErrors = 0;
+                            _nextDxgiRetryUtc = DateTime.UtcNow.Add(DxgiRetryDelay);
+                            Utils.FrameDiagnostics.SetCaptureMode("GDI");
+                            Utils.FrameDiagnostics.RecordEvent("DXGI 连续采集失败，回退 GDI 并延时重试");
+                        }
+                    }
                     // 静止桌面重连时 DXGI 可能只返回超时，用一次实时截图补齐底图。
-                    return _firstFrame ? FallbackCapture(out width, out height) : result;
+                    return _firstFrame ? FallbackCapture(output, out width, out height) : result;
                 }
 
                 try
                 {
+                    _captureErrors = 0;
                     width = _dxgiCapture.Width;
                     height = _dxgiCapture.Height;
 
@@ -194,37 +212,23 @@ namespace LocalRemoteDesktop.Capture
 
                     if (isFullFrame)
                     {
-                        var region = new SharpDX.Mathematics.Interop.RawRectangle
+                        dirtyRect = new SharpDX.Mathematics.Interop.RawRectangle
                         {
-                            Left = 0,
-                            Top = 0,
                             Right = width,
                             Bottom = height
                         };
-
-                        byte[] jpeg = EncodeJpeg(pixels, width, height, region);
-                        result.Add(new TileInfo
-                        {
-                            X = 0,
-                            Y = 0,
-                            Width = width,
-                            Height = height,
-                            JpegData = jpeg
-                        });
                     }
-                    else
+
+                    EncodeJpeg(output, pixels, width, height, dirtyRect);
+                    result.Add(new TileInfo
                     {
-                        byte[] jpeg = EncodeJpeg(pixels, width, height, dirtyRect);
-                        result.Add(new TileInfo
-                        {
-                            X = dirtyRect.Left,
-                            Y = dirtyRect.Top,
-                            Width = dirtyRect.Right - dirtyRect.Left,
-                            Height = dirtyRect.Bottom - dirtyRect.Top,
-                            JpegData = jpeg
-                        });
-                    }
-
+                        X = dirtyRect.Left,
+                        Y = dirtyRect.Top,
+                        Width = dirtyRect.Right - dirtyRect.Left,
+                        Height = dirtyRect.Bottom - dirtyRect.Top,
+                        JpegData = output.GetBuffer(),
+                        JpegLength = (int)output.Length
+                    });
                     _firstFrame = false;
                 }
                 finally
@@ -240,12 +244,13 @@ namespace LocalRemoteDesktop.Capture
         /// 将 BGRA32 像素数据中指定区域编码为 JPEG。
         /// 只编码脏矩形时，JPEG 体积和编码耗时都随区域面积下降。
         /// </summary>
-        private byte[] EncodeJpeg(byte[] pixels, int width, int height, SharpDX.Mathematics.Interop.RawRectangle region)
+        private void EncodeJpeg(MemoryStream output, byte[] pixels, int width, int height,
+            SharpDX.Mathematics.Interop.RawRectangle region)
         {
             int regionWidth = Math.Min(region.Right - region.Left, width - region.Left);
             int regionHeight = Math.Min(region.Bottom - region.Top, height - region.Top);
             if (regionWidth <= 0 || regionHeight <= 0)
-                return Array.Empty<byte>();
+                throw new InvalidDataException("画面区域无效");
 
             var encodeWatch = System.Diagnostics.Stopwatch.StartNew();
 
@@ -275,33 +280,25 @@ namespace LocalRemoteDesktop.Capture
                     bmp.UnlockBits(bmpData);
                 }
 
-                var jpeg = JpegEncode(bmp);
+                bmp.Save(output, _jpegEncoder, _encoderParams);
                 encodeWatch.Stop();
                 Utils.FrameDiagnostics.RecordEncode(encodeWatch.ElapsedMilliseconds);
-                return jpeg;
             }
         }
 
-        /// <summary>将 Bitmap 编码为 JPEG 字节数组（复用 MemoryStream）</summary>
-        private byte[] JpegEncode(Image image)
-        {
-            if (_reusableStream == null)
-                _reusableStream = new MemoryStream();
-            else
-                _reusableStream.SetLength(0);
-
-            image.Save(_reusableStream, _jpegEncoder, _encoderParams);
-            return _reusableStream.ToArray();
-        }
-
         /// <summary>GDI 回退捕获（当 DXGI 不可用时）</summary>
-        private List<TileInfo> FallbackCapture(out int width, out int height)
+        private List<TileInfo> FallbackCapture(MemoryStream output, out int width, out int height)
         {
             width = 0;
             height = 0;
             var result = new List<TileInfo>();
             try
             {
+                long now = System.Diagnostics.Stopwatch.GetTimestamp();
+                long elapsed = (now - _lastGdiStart) * 1000 / System.Diagnostics.Stopwatch.Frequency;
+                if (_lastGdiStart != 0 && elapsed < GdiFrameIntervalMs)
+                    System.Threading.Thread.Sleep(GdiFrameIntervalMs - (int)elapsed);
+                _lastGdiStart = System.Diagnostics.Stopwatch.GetTimestamp();
                 var screens = System.Windows.Forms.Screen.AllScreens;
                 int idx = Math.Max(0, Math.Min(_monitorIndex, screens.Length - 1));
                 var bounds = screens[idx].Bounds;
@@ -314,12 +311,18 @@ namespace LocalRemoteDesktop.Capture
                     g.CopyFromScreen(bounds.X, bounds.Y, 0, 0, bounds.Size,
                         CopyPixelOperation.SourceCopy);
 
-                    byte[] jpeg = JpegEncode(bmp);
-                    result.Add(new TileInfo { X = 0, Y = 0, Width = width, Height = height, JpegData = jpeg });
+                    bmp.Save(output, _jpegEncoder, _encoderParams);
+                    result.Add(new TileInfo
+                    {
+                        Width = width,
+                        Height = height,
+                        JpegData = output.GetBuffer(),
+                        JpegLength = (int)output.Length
+                    });
                     if (_firstFrame || _hasReportedGdiError)
                     {
                         SizeChanged = true;
-                        Utils.FrameDiagnostics.RecordEvent($"被控端 GDI 截图 {width}x{height}，JPEG {jpeg.Length} 字节");
+                        Utils.FrameDiagnostics.RecordEvent($"被控端 GDI 截图 {width}x{height}，JPEG {output.Length} 字节");
                     }
                     _firstFrame = false;
                     _hasReportedGdiError = false;
@@ -382,8 +385,8 @@ namespace LocalRemoteDesktop.Capture
                 _disposed = true;
                 _dxgiCapture?.Dispose();
                 _dxgiCapture = null;
-                _reusableStream?.Dispose();
-                _reusableStream = null;
+                _encoderParams?.Dispose();
+                _encoderParams = null;
             }
         }
     }

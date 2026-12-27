@@ -12,7 +12,7 @@ using LocalRemoteDesktop.Models;
 using LocalRemoteDesktop.Network;
 
 // 只使用回环地址和未显示的窗口，不启动桌面采集或真实键鼠注入。
-internal static class SessionTests
+internal static partial class SessionTests
 {
     private const BindingFlags PRIVATE = BindingFlags.Instance | BindingFlags.NonPublic;
 
@@ -140,7 +140,7 @@ internal static class SessionTests
         return (long)typeof(RemoteServer).GetProperty("CurrentSessionId", PRIVATE).GetValue(server, null);
     }
 
-    private static void TestSessions(TcpListener listener, int port)
+    private static void TestSessions(TcpListener listener, int port, int sessions)
     {
         using (var server = new RemoteServer())
         {
@@ -152,7 +152,7 @@ internal static class SessionTests
             thread.IsBackground = true;
             thread.Start();
             long previous = 0;
-            for (int i = 0; i < 25; i++)
+            for (int i = 0; i < sessions; i++)
             {
                 using (var peer = new TcpClient("127.0.0.1", port))
                 {
@@ -166,17 +166,150 @@ internal static class SessionTests
                     server.Send(new ProtocolFrame(FrameType.Heartbeat, null));
                     Check(ProtocolFrame.ReadFrom(stream).Type == FrameType.Heartbeat, "wrong session");
                     previous = current;
-                    if (i == 24)
+                    if (i == 49 || i == sessions / 2 || i == sessions - 2)
+                        Snapshot("Session " + (i + 1));
+                    if (i == sessions - 1)
                         Check(SpinWait.SpinUntil(() => !server.IsConnected, 20000), "idle timeout");
                 }
                 Check(SpinWait.SpinUntil(() => Field(server, "_connection").GetValue(server) == null, 2000), "cleanup");
             }
-            Console.WriteLine("PASS 25 sessions, first packet, stale send rejection and idle timeout");
+            Console.WriteLine("PASS " + sessions + " sessions, first packet, stale send rejection and idle timeout");
+        }
+    }
+
+    private static void WriteFrame(NetworkStream stream, ProtocolFrame frame)
+    {
+        byte[] bytes = frame.Serialize();
+        stream.Write(bytes, 0, bytes.Length);
+    }
+
+    private static void TestHeartbeat(TcpListener listener, int port)
+    {
+        using (var client = new RemoteClient())
+        {
+            Check(client.Connect("127.0.0.1", port), "heartbeat connect");
+            using (var peer = listener.AcceptTcpClient())
+            {
+                peer.ReceiveTimeout = 5000;
+                var stream = peer.GetStream();
+                var watch = System.Diagnostics.Stopwatch.StartNew();
+                // STA 线程只处理网络对端，不调度 WPF 消息，覆盖原先 15 秒误断开的场景。
+                for (int i = 0; i < 9; i++)
+                {
+                    var beat = ProtocolFrame.ReadFrom(stream);
+                    Check(beat.Type == FrameType.Heartbeat, "missing heartbeat");
+                    WriteFrame(stream, beat);
+                }
+                Check(client.IsConnected && watch.Elapsed.TotalSeconds > 15, "UI stall disconnect");
+                Console.WriteLine("PASS 9 heartbeats during UI stall");
+            }
+        }
+    }
+
+    private static ProtocolFrame FileMessage(FrameType type, int id, byte[] data)
+    {
+        var method = typeof(ProtocolFrame).GetMethod("ForFile", BindingFlags.Static | BindingFlags.NonPublic);
+        return (ProtocolFrame)method.Invoke(null, new object[] { type, id, data });
+    }
+
+    private static void TestFileProtocol(TcpListener listener, int port, bool numbered)
+    {
+        var source = new byte[1024 * 1024 + 37];
+        new Random(7).NextBytes(source);
+        string path = Path.GetTempFileName();
+        var window = new ClientWindow("127.0.0.1", port);
+        try
+        {
+            File.WriteAllBytes(path, source);
+            var client = new RemoteClient();
+            Field(window, "_client").SetValue(window, client);
+            client.FrameReceived += frame => Call(window, "OnFrameReceived", frame);
+            Check(client.Connect("127.0.0.1", port), "file connect");
+            Field(window, "_isConnected").SetValue(window, true);
+            using (var peer = listener.AcceptTcpClient())
+            {
+                peer.ReceiveTimeout = 4000;
+                var stream = peer.GetStream();
+                var caps = numbered ? new byte[] { 4, 1 } : new byte[] { 4 };
+                WriteFrame(stream, new ProtocolFrame(FrameType.SessionInfo, caps));
+                Check(SpinWait.SpinUntil(() => client.Permissions == SessionPermissions.ReceiveFiles, 2000), "caps");
+                Call(window, "SendFile", path);
+                var request = ProtocolFrame.ReadFrom(stream);
+                int id = 0;
+                if (numbered)
+                {
+                    Check(request.Type == FrameType.FileEnvelope, "file extension");
+                    id = BitConverter.ToInt32(request.Payload, 1);
+                    Check(id > 0 && request.Payload[0] == (byte)FrameType.FileRequest, "request ID");
+                    WriteFrame(stream, FileMessage(FrameType.FileReject, id + 1, new byte[0]));
+                }
+                else
+                    Check(request.Type == FrameType.FileRequest, "legacy request");
+
+                WriteFrame(stream, FileMessage(FrameType.FileAccept, id, new byte[0]));
+                int position = 0, sequence = 0;
+                while (true)
+                {
+                    var packet = ProtocolFrame.ReadFrom(stream);
+                    if (packet.Type == FrameType.Heartbeat)
+                    {
+                        WriteFrame(stream, packet);
+                        continue;
+                    }
+                    int offset = numbered ? 5 : 0;
+                    if (numbered)
+                        Check(BitConverter.ToInt32(packet.Payload, 1) == id, "wrong transfer ID");
+                    var type = numbered ? (FrameType)packet.Payload[0] : packet.Type;
+                    if (type == FrameType.FileEnd)
+                        break;
+                    Check(type == FrameType.FileData, "file block type");
+                    Check(BitConverter.ToInt32(packet.Payload, offset) == sequence++, "block order");
+                    for (int i = offset + 4; i < packet.Payload.Length; i++)
+                        Check(source[position++] == packet.Payload[i], "file content");
+                }
+                Check(position == source.Length, "incomplete file");
+                WriteFrame(stream, FileMessage(FrameType.FileTransferResult, id, new byte[] { 1 }));
+                Check(SpinWait.SpinUntil(() => (int)Field(window, "_activeTransferId").GetValue(window) == -1, 2000),
+                    "transfer not closed");
+                Check(Field(window, "_fileReplyKind").GetValue(window).ToString() == "Completed", "not accepted");
+                Console.WriteLine("PASS file bytes={0}, numbered={1}", position, numbered);
+            }
+        }
+        finally
+        {
+            window.Close();
+            File.Delete(path);
+        }
+    }
+
+    private static void TestClippedCopy()
+    {
+        byte[] source = new byte[60], dest = new byte[48];
+        for (int i = 0; i < source.Length; i++)
+            source[i] = (byte)(i + 1);
+        var pin = System.Runtime.InteropServices.GCHandle.Alloc(source, System.Runtime.InteropServices.GCHandleType.Pinned);
+        try
+        {
+            var method = typeof(LocalRemoteDesktop.Capture.DXGICapture).GetMethod("CopyBgraRegion",
+                BindingFlags.Static | BindingFlags.NonPublic);
+            var rect = Activator.CreateInstance(method.GetParameters()[4].ParameterType, 1, 1, 3, 3);
+            method.Invoke(null, new object[] { pin.AddrOfPinnedObject(), 20, dest, 16, rect });
+            for (int i = 0; i < dest.Length; i++)
+            {
+                int row = i / 16, col = i % 16;
+                int expected = row >= 1 && col >= 4 && col < 12 ? source[row * 20 + col] : 0;
+                Check(dest[i] == expected, "row pitch or clipping");
+            }
+            Console.WriteLine("PASS partial SDR copy, padded row pitch");
+        }
+        finally
+        {
+            pin.Free();
         }
     }
 
     [STAThread]
-    private static int Main()
+    private static int Main(string[] args)
     {
         var listener = new TcpListener(IPAddress.Loopback, 0);
         try
@@ -186,7 +319,14 @@ internal static class SessionTests
             TestCanvas();
             TestRecovery(listener, port);
             TestCommands(listener, port);
-            TestSessions(listener, port);
+            int seconds = int.Parse(args[0]);
+            TestFileProtocol(listener, port, false);
+            TestFileProtocol(listener, port, true);
+            TestClippedCopy();
+            TestHeartbeat(listener, port);
+            TestSessions(listener, port, int.Parse(args[1]));
+            if (seconds > 0)
+                TestVideo(seconds);
             return 0;
         }
         catch (Exception ex)
