@@ -95,6 +95,56 @@ internal static partial class SessionTests
         }
     }
 
+    private static void TestRecoveryAndRelease(DXGICapture gpu, Texture2D source,
+        RawRectangle whole, RawRectangle patch)
+    {
+        // 只注入异常及时间边界，不操作真实驱动，不等待两轮 30 秒。
+        Call(gpu, "SwitchToCpu", new TimeoutException("simulated"));
+        ConvertPixels(gpu, source, whole, 2.5);
+        Check(Field(gpu, "_gpu").GetValue(gpu) == null, "GPU retried too early");
+        var retry = Field(gpu, "_gpuRetryAt");
+        Check((long)retry.GetValue(gpu) > Stopwatch.GetTimestamp(), "missing GPU retry");
+        retry.SetValue(gpu, 1L);
+        for (int i = 0; i < 20; i++)
+        {
+            if (i > 0)
+            {
+                Call(gpu, "SwitchToCpu", new TimeoutException("simulated"));
+                ConvertPixels(gpu, source, whole, 2.5);
+                retry.SetValue(gpu, 1L);
+            }
+            object[] args = { source, false, patch };
+            Call(gpu, "ConvertDesktop", args);
+            Check((bool)args[1] && Field(gpu, "_gpu").GetValue(gpu) != null, "recovery must redraw full desktop");
+        }
+
+        Console.WriteLine("GPU memory: " + Call(gpu, "DescribeGpuMemory"));
+        Call(gpu, "SwitchToCpu", new DllNotFoundException("simulated"));
+        Check((long)retry.GetValue(gpu) == 0, "compiler failure should not loop");
+        Call(gpu, "ResetFallbacks");
+        ConvertPixels(gpu, source, whole, 2.5);
+        Check(Field(gpu, "_gpu").GetValue(gpu) != null, "device change did not reset fallback");
+
+        using (var runner = new LocalRemoteDesktop.ServerRunner())
+        {
+            var capture = new ScreenCapture();
+            Field(capture, "_dxgiCapture").SetValue(capture, gpu);
+            Field(runner, "_capture").SetValue(runner, capture);
+            Field(runner, "_server").SetValue(runner, new LocalRemoteDesktop.Network.RemoteServer());
+            object pool = Field(runner, "_buffers").GetValue(runner);
+            var rented = (System.IO.MemoryStream)Call(pool, "Rent");
+            Call(pool, "Return", rented);
+            long now = Stopwatch.GetTimestamp();
+            Check(!(bool)Call(runner, "ReleaseIfIdle", now - 29 * Stopwatch.Frequency), "early idle release");
+            Check((bool)Call(runner, "ReleaseIfIdle", now - 31 * Stopwatch.Frequency), "late idle release");
+            Check(!rented.CanWrite && Field(gpu, "_device").GetValue(gpu) == null &&
+                Field(gpu, "_pixelBuffer").GetValue(gpu) == null &&
+                Field(capture, "_dxgiCapture").GetValue(capture) == null, "resources still held");
+            Check((bool)Field(capture, "_firstFrame").GetValue(capture), "next session needs full frame");
+        }
+        Console.WriteLine("PASS 20 GPU recoveries, permanent failure, device reset and idle boundary");
+    }
+
     private static void TestShader(DriverType driver)
     {
         const int width = 257, height = 128;
@@ -141,6 +191,7 @@ internal static partial class SessionTests
                 else
                     Check(after[i] == before[i], "outside partial update");
             }
+            TestRecoveryAndRelease(gpu, source, whole, patch);
             Console.WriteLine("PASS {0} HDR full, idle white change, partial update, max error={1}", driver, difference);
         }
     }

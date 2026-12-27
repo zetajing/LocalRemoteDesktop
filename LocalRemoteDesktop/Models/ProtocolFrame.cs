@@ -9,6 +9,16 @@ namespace LocalRemoteDesktop.Models
         private readonly System.Collections.Generic.Stack<MemoryStream> _free =
             new System.Collections.Generic.Stack<MemoryStream>();
 
+        // 只清理已经归还的流，正在写网络的帧仍由发送线程持有。
+        internal void Clear()
+        {
+            lock (_free)
+            {
+                while (_free.Count > 0)
+                    _free.Pop().Dispose();
+            }
+        }
+
         internal MemoryStream Rent()
         {
             lock (_free)

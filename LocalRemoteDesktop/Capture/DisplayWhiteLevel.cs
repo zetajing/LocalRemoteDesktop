@@ -65,6 +65,7 @@ namespace LocalRemoteDesktop.Capture
         private long _nextCheck;
         private double? _lastHdrScale;
         private bool _reportedFailure;
+        internal bool TopologyChanged { get; private set; }
         internal bool? IsHdr { get; private set; }
         internal double Scale { get; private set; } = 1.0;
         internal string Mode => !IsHdr.HasValue ? "未知" : IsHdr.Value ? "HDR" : "SDR/WCG";
@@ -72,6 +73,7 @@ namespace LocalRemoteDesktop.Capture
         // 显示器描述是快照。系统切换高级颜色时旧工厂可能失效，必须重新按设备名匹配。
         internal bool Refresh(string deviceName)
         {
+            TopologyChanged = false;
             long now = System.Diagnostics.Stopwatch.GetTimestamp();
             if (now < _nextCheck)
                 return false;
@@ -80,7 +82,8 @@ namespace LocalRemoteDesktop.Capture
             bool? hdr = null;
             try
             {
-                if (_factory == null || !_factory.IsCurrent)
+                TopologyChanged = _factory != null && !_factory.IsCurrent;
+                if (_factory == null || TopologyChanged)
                     FindOutput(deviceName);
                 if (_output != null)
                 {

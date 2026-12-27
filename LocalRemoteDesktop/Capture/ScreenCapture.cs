@@ -109,11 +109,26 @@ namespace LocalRemoteDesktop.Capture
             lock (_captureLock)
             {
                 _monitorIndex = index;
-                _dxgiCapture?.Dispose();
-                _dxgiCapture = null;
-                _firstFrame = true;
-                _nextDxgiRetryUtc = DateTime.MinValue;
+                ReleaseCaptureResources();
             }
+        }
+
+        // 保留显示器选择与编码参数。下次有会话时重新创建设备并发送整屏。
+        internal void ReleaseIdleResources()
+        {
+            lock (_captureLock)
+            {
+                ReleaseCaptureResources();
+            }
+        }
+
+        private void ReleaseCaptureResources()
+        {
+            _captureErrors = 0;
+            _dxgiCapture?.Dispose();
+            _dxgiCapture = null;
+            _firstFrame = true;
+            _nextDxgiRetryUtc = DateTime.MinValue;
         }
 
         /// <summary>获取当前捕获的显示器索引</summary>
@@ -168,8 +183,10 @@ namespace LocalRemoteDesktop.Capture
                 }
 
                 // 2. 捕获帧。dirtyRect 是本帧的变化区域；空表示无法判断，按整屏处理。
-                if (!_dxgiCapture.TryAcquireNextFrame(_firstFrame,
-                    out byte[] pixels, out bool sizeChanged, out SharpDX.Mathematics.Interop.RawRectangle dirtyRect))
+                bool acquired = _dxgiCapture.TryAcquireNextFrame(_firstFrame,
+                    out byte[] pixels, out bool sizeChanged, out SharpDX.Mathematics.Interop.RawRectangle dirtyRect);
+                Utils.FrameDiagnostics.ReportResourcesIfDue(_dxgiCapture);
+                if (!acquired)
                 {
                     // 普通静止超时不触发重建。真正失败后重新取整屏，避免漏掉变化区域。
                     if (_dxgiCapture.CaptureFailed)
@@ -291,6 +308,7 @@ namespace LocalRemoteDesktop.Capture
         {
             width = 0;
             height = 0;
+            Utils.FrameDiagnostics.ReportResourcesIfDue(null);
             var result = new List<TileInfo>();
             try
             {

@@ -507,9 +507,12 @@ namespace LocalRemoteDesktop
             }
         }
 
+        private long _disconnectedAt;
+
         private void OnDisconnected()
         {
             _isConnected = false;
+            Interlocked.Exchange(ref _disconnectedAt, System.Diagnostics.Stopwatch.GetTimestamp());
             Interlocked.Increment(ref _screenVersion);
             lock (_pendingFrameLock)
             {
@@ -637,6 +640,22 @@ namespace LocalRemoteDesktop
                     MessageBox.Show(app.MainWindow, warning, "防止画面循环", MessageBoxButton.OK, MessageBoxImage.Warning);
                     return;
                 }
+            }
+
+            // 断开后窗口可能长期保留；等解码线程完成最后一帧，再释放画布及像素数组。
+            long disconnectedAt = Interlocked.Read(ref _disconnectedAt);
+            if (disconnectedAt != 0 && !_isConnected &&
+                System.Diagnostics.Stopwatch.GetTimestamp() - disconnectedAt >= 30L * System.Diagnostics.Stopwatch.Frequency)
+            {
+                lock (_pendingFrameLock)
+                {
+                    if (_isDecodingFrame)
+                        return;
+                    _decodedPixels = null;
+                }
+                RemoteImage.Source = null;
+                _canvas = null;
+                Interlocked.Exchange(ref _disconnectedAt, 0);
             }
 
             var elapsedTicks = _latencyWatch.ElapsedTicks - _statsWindowStartTicks;

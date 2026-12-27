@@ -107,6 +107,7 @@ namespace LocalRemoteDesktop
         /// </summary>
         private void CaptureLoop()
         {
+            long lastCapture = 0;
             while (_running)
             {
                 MemoryStream buffer = null;
@@ -115,10 +116,13 @@ namespace LocalRemoteDesktop
                     long sessionId = _server.CurrentSessionId;
                     if (sessionId == 0)
                     {
+                        if (lastCapture != 0 && ReleaseIfIdle(lastCapture))
+                            lastCapture = 0;
                         Thread.Sleep(IdleDelayMilliseconds);
                         continue;
                     }
 
+                    lastCapture = System.Diagnostics.Stopwatch.GetTimestamp();
                     var captureWatch = System.Diagnostics.Stopwatch.StartNew();
                     buffer = _buffers.Rent();
                     var tiles = _capture.CaptureChangedTiles(buffer, out int width, out int height);
@@ -161,6 +165,18 @@ namespace LocalRemoteDesktop
                     _buffers.Return(buffer);
                 }
             }
+        }
+
+        // 只在采集线程上调用，短暂重连复用纹理。释放前再次核对会话。
+        private bool ReleaseIfIdle(long lastCapture)
+        {
+            long elapsed = System.Diagnostics.Stopwatch.GetTimestamp() - lastCapture;
+            if (elapsed < 30L * System.Diagnostics.Stopwatch.Frequency || _server.CurrentSessionId != 0)
+                return false;
+            _capture.ReleaseIdleResources();
+            _buffers.Clear();
+            FrameDiagnostics.RecordEvent("空闲 30 秒，已释放采集设备、纹理和待用 JPEG 缓冲区");
+            return true;
         }
 
         #region 画面发送队列

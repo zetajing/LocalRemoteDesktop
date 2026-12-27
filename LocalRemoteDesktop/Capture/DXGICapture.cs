@@ -33,6 +33,10 @@ namespace LocalRemoteDesktop.Capture
         private bool _refreshColor;
         private bool _disableGpu;
         private bool _legacy;
+        private long _gpuRetryAt;
+        private long _legacyRetryAt;
+        private static readonly long RetryTicks = 30L * System.Diagnostics.Stopwatch.Frequency;
+        internal string ConversionMode { get; private set; } = "DXGI 等待首帧";
         private bool _hasDesktop;
         private string _deviceName;
         private byte[] _pixelBuffer; // 复用的像素缓冲区，避免每帧分配 8MB
@@ -57,6 +61,8 @@ namespace LocalRemoteDesktop.Capture
                 return false;
 
             DisposeCaptureResources();
+            if (MonitorIndex != monitorIndex)
+                ResetFallbacks();
             MonitorIndex = monitorIndex;
 
             try
@@ -213,9 +219,21 @@ namespace LocalRemoteDesktop.Capture
             try
             {
                 // 每秒最多检查一次。即使桌面完全静止，也不能漏掉亮度变化。
+                if (_legacy && System.Diagnostics.Stopwatch.GetTimestamp() >= _legacyRetryAt)
+                {
+                    ResetFallbacks();
+                    Reinitialize();
+                    return false;
+                }
                 bool? previousHdr = _display.IsHdr;
                 bool changed = _display.Refresh(_deviceName);
                 // 某些驱动切换到 HDR 后旧复制对象仍然只提供 BGRA8，重新协商浮点格式。
+                if (_display.TopologyChanged)
+                {
+                    ResetFallbacks();
+                    Reinitialize();
+                    return false;
+                }
                 if (previousHdr == false && _display.IsHdr == true &&
                     _sourceFormat == Format.B8G8R8A8_UNorm && !_legacy)
                 {
@@ -247,8 +265,9 @@ namespace LocalRemoteDesktop.Capture
                         return true;
                     }
                     CaptureFailed = true;
-                    if (result.Code == SharpDX.DXGI.ResultCode.AccessLost.Result.Code)
+                    if (RequiresNewDevice(result.Code))
                     {
+                        ResetFallbacks();
                         Reinitialize();
                         return false;
                     }
@@ -297,8 +316,10 @@ namespace LocalRemoteDesktop.Capture
             {
                 // Acquire 成功后，后续 Query/Copy/Map/Marshal 任一步异常都必须配对释放帧。
                 bool released = !acquiredThisCall || ReleaseFrameNoThrow();
-                if (!released || (_legacy && _sourceFormat == Format.R16G16B16A16_Float) ||
-                    ex.ResultCode.Code == SharpDX.DXGI.ResultCode.AccessLost.Result.Code)
+                bool lost = RequiresNewDevice(ex.ResultCode.Code);
+                if (lost)
+                    ResetFallbacks();
+                if (!released || lost || (_legacy && _sourceFormat == Format.R16G16B16A16_Float))
                 {
                     Reinitialize();
                 }
@@ -462,6 +483,20 @@ namespace LocalRemoteDesktop.Capture
             }
         }
 
+        private void SwitchToCpu(Exception ex)
+        {
+            // 编译器缺失、着色器编译失败或硬件不支持时，等设备重新创建再检测。
+            bool unsupported = ex is DllNotFoundException || ex is EntryPointNotFoundException ||
+                ex is NotSupportedException ||
+                ex.HResult == SharpDX.DXGI.ResultCode.Unsupported.Result.Code;
+            _disableGpu = true;
+            _gpuRetryAt = unsupported ? 0 : System.Diagnostics.Stopwatch.GetTimestamp() + RetryTicks;
+            Utils.FrameDiagnostics.RecordGpuFallback();
+            string retryMode = unsupported ? "设备变化后重试" : "30 秒后重试";
+            Utils.FrameDiagnostics.RecordEvent($"HDR GPU 转换失败，切换 CPU，{retryMode}：{ex.Message}");
+            ResetConversion();
+        }
+
         private byte[] ConvertDesktop(Texture2D texture, ref bool full, RawRectangle region)
         {
             bool fp16 = _sourceFormat == Format.R16G16B16A16_Float;
@@ -469,6 +504,19 @@ namespace LocalRemoteDesktop.Capture
             var watch = System.Diagnostics.Stopwatch.StartNew();
             var area = full ? new RawRectangle(0, 0, Width, Height) : region;
             byte[] pixels = null;
+            // 仅使用新桌面纹理恢复。旧 CPU 的 staging 纹理为 FP16，不能当作 GPU 的 BGRA8 输出。
+            bool retry = fp16 && texture != null && _disableGpu && _gpuRetryAt > 0 &&
+                System.Diagnostics.Stopwatch.GetTimestamp() >= _gpuRetryAt;
+            if (retry)
+            {
+                ResetConversion();
+                _disableGpu = false;
+                _gpuRetryAt = 0;
+                full = true;
+                report = true;
+                area = new RawRectangle(0, 0, Width, Height);
+            }
+
             if (fp16 && !_disableGpu)
             {
                 try
@@ -477,13 +525,15 @@ namespace LocalRemoteDesktop.Capture
                         _gpu = new HdrGpuConverter(_device, _context, Width, Height);
                     var converted = _gpu.Convert(texture, area, _display.Scale);
                     pixels = ReadPixels(converted, Format.B8G8R8A8_UNorm, full, area);
+                    if (retry)
+                        Utils.FrameDiagnostics.RecordEvent("HDR GPU 转换已恢复，刷新整屏");
                 }
                 catch (Exception ex)
                 {
-                    // 同一采集实例不反复创建失败的着色器，切换路径后先重建完整底图。
-                    Utils.FrameDiagnostics.RecordEvent("HDR GPU 转换失败，切换 CPU：" + ex.Message);
-                    _disableGpu = true;
-                    ResetConversion();
+                    if (ex is SharpDXException error && RequiresNewDevice(error.ResultCode.Code))
+                        throw;
+
+                    SwitchToCpu(ex);
                     if (texture == null)
                         throw;
                     report = true;
@@ -502,7 +552,10 @@ namespace LocalRemoteDesktop.Capture
                 }
                 catch (Exception ex) when (fp16)
                 {
+                    if (ex is SharpDXException error && RequiresNewDevice(error.ResultCode.Code))
+                        throw;
                     _legacy = true;
+                    _legacyRetryAt = System.Diagnostics.Stopwatch.GetTimestamp() + RetryTicks;
                     Utils.FrameDiagnostics.RecordEvent("HDR CPU 转换失败，准备改用 BGRA8：" + ex.Message);
                     throw;
                 }
@@ -516,6 +569,7 @@ namespace LocalRemoteDesktop.Capture
                 string mode = $"DXGI {Width}x{Height} {_sourceFormat} {_deviceName} {_display.Mode}";
                 if (fp16)
                     mode += $" {(_gpu == null ? "CPU" : "GPU")} 转换，白点 {_display.Scale * 80:F1} 尼特";
+                ConversionMode = mode;
                 Utils.FrameDiagnostics.SetCaptureMode(mode);
                 Utils.FrameDiagnostics.RecordEvent($"{mode}，转换及读回 {watch.Elapsed.TotalMilliseconds:F2} ms");
             }
@@ -605,6 +659,46 @@ namespace LocalRemoteDesktop.Capture
             return new Texture2D(_device, desc);
         }
 
+        private static bool RequiresNewDevice(int code)
+        {
+            return code == SharpDX.DXGI.ResultCode.AccessLost.Result.Code ||
+                code == SharpDX.DXGI.ResultCode.DeviceReset.Result.Code ||
+                code == SharpDX.DXGI.ResultCode.DeviceRemoved.Result.Code ||
+                code == SharpDX.DXGI.ResultCode.DeviceHung.Result.Code;
+        }
+
+        private void ResetFallbacks()
+        {
+            _disableGpu = false;
+            _gpuRetryAt = 0;
+            _legacy = false;
+            _legacyRetryAt = 0;
+        }
+
+        // DXGI 返回本进程在当前适配器的内存分段用量，集显的本地段也可能使用系统内存。
+        internal string DescribeGpuMemory()
+        {
+            if (_device == null)
+                return "显存不可用";
+            try
+            {
+                using (var dxgi = _device.QueryInterface<SharpDX.DXGI.Device>())
+                using (var adapter = dxgi.GetParent<Adapter>())
+                using (var memory = adapter.QueryInterfaceOrNull<Adapter3>())
+                {
+                    if (memory == null)
+                        return "显存不可用";
+                    long local = memory.QueryVideoMemoryInfo(0, MemorySegmentGroup.Local).CurrentUsage;
+                    long shared = memory.QueryVideoMemoryInfo(0, MemorySegmentGroup.NonLocal).CurrentUsage;
+                    return $"GPU 本地段={local / 1048576.0:F1} MiB，非本地段={shared / 1048576.0:F1} MiB";
+                }
+            }
+            catch (SharpDXException ex)
+            {
+                return "显存查询失败 " + ex.ResultCode;
+            }
+        }
+
         private void Reinitialize()
         {
             if (_disposed)
@@ -622,6 +716,8 @@ namespace LocalRemoteDesktop.Capture
             ResetConversion();
             _display?.Dispose();
             _display = null;
+            ConversionMode = "DXGI 等待首帧";
+            _pixelBuffer = null;
             _sourceFormat = Format.Unknown;
             _refreshColor = false;
             _duplication?.Dispose();

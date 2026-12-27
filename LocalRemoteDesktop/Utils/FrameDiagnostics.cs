@@ -95,6 +95,37 @@ namespace LocalRemoteDesktop.Utils
             }
         }
 
+        private static long _nextResourceReport;
+        private static int _gpuFallbacks;
+
+        internal static void RecordGpuFallback()
+        {
+            Interlocked.Increment(ref _gpuFallbacks);
+        }
+
+        // 由单个采集线程调用。静止桌面没有新帧，也应有资源采样。
+        internal static void ReportResourcesIfDue(Capture.DXGICapture capture)
+        {
+            long now = System.Diagnostics.Stopwatch.GetTimestamp();
+            if (now < _nextResourceReport)
+                return;
+            _nextResourceReport = now + 60L * System.Diagnostics.Stopwatch.Frequency;
+            try
+            {
+                using (var process = System.Diagnostics.Process.GetCurrentProcess())
+                {
+                    string mode = capture == null ? "GDI" : capture.ConversionMode;
+                    string gpu = capture?.DescribeGpuMemory() ?? "显存不可用";
+                    RecordEvent($"资源 {mode}，{gpu}，进程私有={process.PrivateMemorySize64 / 1048576.0:F1} MiB，" +
+                        $"句柄={process.HandleCount}，累计 GPU 回退={Volatile.Read(ref _gpuFallbacks)}");
+                }
+            }
+            catch (Exception ex)
+            {
+                System.Diagnostics.Debug.WriteLine("资源采样失败：" + ex.Message);
+            }
+        }
+
         internal static void SetCaptureMode(string mode)
         {
             lock (SyncRoot)

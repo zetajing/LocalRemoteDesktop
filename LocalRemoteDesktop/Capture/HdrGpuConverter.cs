@@ -64,7 +64,7 @@ float4 Pixel(float4 position : SV_Position) : SV_Target
                 if (result < 0 || compiled == null)
                 {
                     string message = errors == null ? result.ToString("X8") : Marshal.PtrToStringAnsi(errors.BufferPointer);
-                    throw new InvalidOperationException("HDR 着色器编译失败：" + message);
+                    throw new NotSupportedException("HDR 着色器编译失败：" + message);
                 }
                 var bytes = new byte[(int)compiled.BufferSize];
                 Marshal.Copy(compiled.BufferPointer, bytes, 0, bytes.Length);
