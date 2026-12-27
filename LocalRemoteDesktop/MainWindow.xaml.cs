@@ -19,6 +19,7 @@ namespace LocalRemoteDesktop
         internal MainWindow(App app)
         {
             InitializeComponent();
+            Title = $"LocalRemoteDesktop {App.DisplayVersion} — 局域网远程桌面";
             _app = app;
 
             LoadQualityOptions();

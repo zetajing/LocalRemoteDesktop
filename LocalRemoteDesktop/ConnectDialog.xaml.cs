@@ -45,6 +45,15 @@ namespace LocalRemoteDesktop
                 return;
             }
 
+            var warning = (Application.Current as App)?.GetLoopWarning(host, port);
+            if (warning != null)
+            {
+                MessageBox.Show(this, warning, "防止画面循环", MessageBoxButton.OK, MessageBoxImage.Warning);
+                HostTextBox.Focus();
+                HostTextBox.SelectAll();
+                return;
+            }
+
             Host = host;
             Port = port;
             DialogResult = true;

@@ -171,10 +171,8 @@ namespace LocalRemoteDesktop.Network
                     var connection = new Connection(pendingClient, pendingStream);
                     if (!PromotePendingClient(pendingClient, connection))
                     {
-                        connection.Dispose();
-                        pendingStream = null;
-                        pendingClient = null;
-                        break;
+                        // 忙时由 finally 关闭本次连接，继续接收后续的重连请求。
+                        continue;
                     }
 
                     promoted = true;
@@ -188,7 +186,7 @@ namespace LocalRemoteDesktop.Network
                     if (!SendSessionInfo(connection))
                     {
                         RemoveConnection(connection);
-                        break;
+                        continue;
                     }
 
                     var receiveThread = new Thread(() => ReceiveLoop(connection))

@@ -113,12 +113,16 @@ namespace LocalRemoteDesktop
                     captureWatch.Stop();
 
                     if (tiles.Count == 0)
-                        continue; // 无变化，立刻再取（Acquire 内已阻塞等待）
+                    {
+                        // DXGI 超时通常已等待 100ms；截图立即失败时限速，避免空转。
+                        if (captureWatch.ElapsedMilliseconds < IdleDelayMilliseconds)
+                            Thread.Sleep(IdleDelayMilliseconds);
+                        continue;
+                    }
 
-                    // 分辨率是否变了？发送 ScreenInfo
+                    var (w, h) = _capture.GetScreenSize();
                     if (_capture.SizeChanged || !_screenInfoSent)
                     {
-                        var (w, h) = _capture.GetScreenSize();
                         var info = new byte[4];
                         Buffer.BlockCopy(BitConverter.GetBytes(w), 0, info, 0, 2);
                         Buffer.BlockCopy(BitConverter.GetBytes(h), 0, info, 2, 2);
@@ -127,10 +131,11 @@ namespace LocalRemoteDesktop
                         _server.Send(new ProtocolFrame(FrameType.ScreenInfo, info));
                     }
 
-                    // 画面帧只入队，不在这里等网络写完：
-                    // 发送慢时丢旧帧保新帧，采集线程可以继续采下一帧。
+                    // 只有完整桌面才能替换尚未发送的底图。
                     var sendWatch = System.Diagnostics.Stopwatch.StartNew();
-                    EnqueueFrame(new PendingFrame(tiles));
+                    var first = tiles[0];
+                    bool isFullFrame = first.X == 0 && first.Y == 0 && first.Width == w && first.Height == h;
+                    EnqueueFrame(new PendingFrame(tiles), isFullFrame);
                     sendWatch.Stop();
 
                     FrameDiagnostics.Record(
@@ -165,13 +170,16 @@ namespace LocalRemoteDesktop
         private volatile bool _frameSenderRunning;
 
         /// <summary>
-        /// 只保留最新一帧。网络或编码跟不上时，旧帧直接丢弃——
-        /// 远程桌面里过期画面没有价值，保住帧率比保住每一帧重要。
+        /// 全帧可以覆盖旧帧。局部更新依赖前一帧，等待发送线程取走后再入队。
         /// </summary>
-        private void EnqueueFrame(PendingFrame frame)
+        private void EnqueueFrame(PendingFrame frame, bool isFullFrame)
         {
             lock (_frameQueueLock)
             {
+                while (!isFullFrame && _pendingFrame != null && _running)
+                    Monitor.Wait(_frameQueueLock, 100);
+                if (!_running)
+                    return;
                 _pendingFrame = frame;
             }
 
@@ -200,6 +208,7 @@ namespace LocalRemoteDesktop
                 {
                     frame = _pendingFrame;
                     _pendingFrame = null;
+                    Monitor.PulseAll(_frameQueueLock);
                 }
 
                 if (frame == null || !_frameSenderRunning)

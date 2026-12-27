@@ -1,4 +1,5 @@
 using System;
+using System.Net;
 using System.Net.Sockets;
 using System.Threading;
 using LocalRemoteDesktop.Models;
@@ -24,6 +25,9 @@ namespace LocalRemoteDesktop.Network
 
         public event Action<ProtocolFrame> FrameReceived;
         public event Action Disconnected;
+
+        /// <summary>实际连接到的地址，主机名解析后用它判断是否出现反向连接。</summary>
+        internal string RemoteAddress { get; private set; }
 
         /// <summary>TCP 建立并进入业务传输状态后为 true。</summary>
         public bool IsConnected
@@ -76,6 +80,7 @@ namespace LocalRemoteDesktop.Network
                         NoDelay = true
                     };
                     client.Connect(host, port);
+                    RemoteAddress = ((IPEndPoint)client.Client.RemoteEndPoint).Address.ToString();
                     stream = client.GetStream();
 
                     var receiveThread = new Thread(() => ReceiveLoop(client, stream))

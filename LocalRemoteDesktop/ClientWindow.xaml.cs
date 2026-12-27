@@ -25,6 +25,8 @@ namespace LocalRemoteDesktop
 
         // 帧率统计
         private long _displayedFrameCount;   // 只计真正显示出来的画面
+        private long _receivedImageCount;
+        private long _totalDisplayed;
         private long _bytesReceived;
         private long _statsWindowStartTicks; // Stopwatch ticks，避免 DateTime 时钟跳变
         private System.Windows.Threading.DispatcherTimer _statsTimer;
@@ -34,11 +36,12 @@ namespace LocalRemoteDesktop
         private long _roundTripMilliseconds;
         private long _lastHeartbeatSentAt; // 上次心跳发送时 Stopwatch ticks
 
-        // 解码：后台线程解码，只保留最新一块待显示区域
+        // 解码：整屏可替换待处理画面，增量必须按顺序合成
         private readonly object _pendingFrameLock = new object();
         private TileFrame _pendingFrame;
         private System.Windows.Media.Imaging.WriteableBitmap _canvas;
-        private int _isDecodingFrame;
+        private bool _isDecodingFrame;
+        private byte[] _decodedPixels;
         private volatile bool _hasReceivedFrame;
         private int _hasReportedFrameError;
 
@@ -151,6 +154,7 @@ namespace LocalRemoteDesktop
         {
             try
             {
+                FrameDiagnostics.RecordEvent($"控制端 {App.DisplayVersion} 开始连接");
                 _client = new RemoteClient();
                 _client.FrameReceived += OnFrameReceived;
                 _client.Disconnected += OnDisconnected;
@@ -205,7 +209,7 @@ namespace LocalRemoteDesktop
         private void OnFrameReceived(ProtocolFrame frame)
         {
             // 带宽统计包含所有入站帧，画面帧率只计成功写入画布的帧。
-            _bytesReceived += frame.Payload?.Length ?? 0;
+            Interlocked.Add(ref _bytesReceived, frame.Payload?.Length ?? 0);
 
             switch (frame.Type)
             {
@@ -214,6 +218,8 @@ namespace LocalRemoteDesktop
                     break;
 
                 case FrameType.TileImage:
+                    if (Interlocked.Increment(ref _receivedImageCount) == 1)
+                        FrameDiagnostics.RecordEvent($"控制端收到首个图像包，{frame.Payload.Length} 字节");
                     HandleTileImage(frame);
                     break;
 
@@ -281,6 +287,7 @@ namespace LocalRemoteDesktop
                 return;
 
             var payload = frame.Payload;
+            bool isFullFrame = true;
             TileFrame pending;
             if (HasJpegHeader(payload, 0))
             {
@@ -295,6 +302,7 @@ namespace LocalRemoteDesktop
                     return;
                 }
 
+                isFullFrame = tile.x == 0 && tile.y == 0 && tile.w == _remoteWidth && tile.h == _remoteHeight;
                 pending = new TileFrame(tile.x, tile.y, tile.jpeg);
             }
             else
@@ -304,10 +312,19 @@ namespace LocalRemoteDesktop
             }
 
             lock (_pendingFrameLock)
-                _pendingFrame = pending;
+            {
+                // 局部更新必须有完整底图，不能让随后到达的小块覆盖尚未解码的首帧。
+                while (!isFullFrame && _pendingFrame != null && !_isClosing)
+                    Monitor.Wait(_pendingFrameLock, 100);
 
-            if (Interlocked.Exchange(ref _isDecodingFrame, 1) == 1)
-                return; // 已有解码线程在跑，它会把最新区域显示出来
+                if (_isClosing)
+                    return;
+
+                _pendingFrame = pending;
+                if (_isDecodingFrame)
+                    return;
+                _isDecodingFrame = true;
+            }
 
             ThreadPool.QueueUserWorkItem(_ => DecodePendingFrames());
         }
@@ -322,47 +339,42 @@ namespace LocalRemoteDesktop
         private void ReportFirstFrameError(string message)
         {
             // 连续坏帧只提示一次，仍继续接收，首张有效画面会自动隐藏提示。
-            if (!_hasReceivedFrame && Interlocked.Exchange(ref _hasReportedFrameError, 1) == 0)
+            if (Interlocked.Exchange(ref _hasReportedFrameError, 1) != 0)
+                return;
+            FrameDiagnostics.RecordEvent($"控制端 {message}");
+            if (!_hasReceivedFrame)
                 PostStatus(message);
         }
 
         private void DecodePendingFrames()
         {
-            try
+            while (!_isClosing)
             {
-                while (!_isClosing)
-                {
-                    TileFrame pending;
-                    lock (_pendingFrameLock)
-                    {
-                        pending = _pendingFrame;
-                        _pendingFrame = null;
-                    }
-
-                    if (pending == null)
-                        return;
-
-                    var bitmap = DecodeJpeg(pending.Jpeg);
-                    if (bitmap != null)
-                        ShowDecodedFrame(new TileFrame(pending.X, pending.Y, bitmap));
-                    else
-                        ReportFirstFrameError("画面解码失败，正在等待下一帧");
-                }
-            }
-            finally
-            {
-                Interlocked.Exchange(ref _isDecodingFrame, 0);
-
-                // 解码期间可能又有新区域进来：此时没有解码线程在跑，必须重新拉起。
-                bool hasPending;
+                TileFrame pending;
                 lock (_pendingFrameLock)
-                    hasPending = _pendingFrame != null;
-                if (hasPending && !_isClosing && Interlocked.Exchange(ref _isDecodingFrame, 1) == 0)
-                    ThreadPool.QueueUserWorkItem(_ => DecodePendingFrames());
+                {
+                    pending = _pendingFrame;
+                    _pendingFrame = null;
+                    Monitor.PulseAll(_pendingFrameLock);
+                    if (pending == null)
+                    {
+                        _isDecodingFrame = false;
+                        return;
+                    }
+                }
+
+                try
+                {
+                    DecodeAndDisplay(pending);
+                }
+                catch (Exception ex)
+                {
+                    if (!_isClosing)
+                        ReportFirstFrameError($"画面处理失败：{ex.Message}");
+                }
             }
         }
 
-        /// <summary>待解码/待合成的画面区域。</summary>
         private sealed class TileFrame
         {
             public TileFrame(int x, int y, byte[] jpeg)
@@ -372,93 +384,64 @@ namespace LocalRemoteDesktop
                 Jpeg = jpeg;
             }
 
-            public TileFrame(int x, int y, System.Windows.Media.Imaging.BitmapSource bitmap)
-            {
-                X = x;
-                Y = y;
-                Bitmap = bitmap;
-            }
-
             public int X { get; }
             public int Y { get; }
             public byte[] Jpeg { get; }
-            public System.Windows.Media.Imaging.BitmapSource Bitmap { get; }
         }
 
-        private static System.Windows.Media.Imaging.BitmapSource DecodeJpeg(byte[] jpeg)
+        private void DecodeAndDisplay(TileFrame tile)
         {
-            try
+            int width, height;
+            using (var stream = new MemoryStream(tile.Jpeg, false))
             {
-                using (var ms = new MemoryStream(jpeg))
+                var decoder = new System.Windows.Media.Imaging.JpegBitmapDecoder(
+                    stream, System.Windows.Media.Imaging.BitmapCreateOptions.None,
+                    System.Windows.Media.Imaging.BitmapCacheOption.OnLoad);
+                System.Windows.Media.Imaging.BitmapSource bitmap = decoder.Frames[0];
+                if (bitmap.Format != System.Windows.Media.PixelFormats.Bgr32)
                 {
-                    var decoder = new System.Windows.Media.Imaging.JpegBitmapDecoder(
-                        ms,
-                        System.Windows.Media.Imaging.BitmapCreateOptions.None,
-                        System.Windows.Media.Imaging.BitmapCacheOption.OnLoad);
-                    // CopyPixels 只复制字节，不转换格式。灰度等 JPEG 也要与画布的 Bgr32 一致。
-                    System.Windows.Media.Imaging.BitmapSource bitmap = decoder.Frames[0];
-                    if (bitmap.Format != System.Windows.Media.PixelFormats.Bgr32)
-                    {
-                        bitmap = new System.Windows.Media.Imaging.FormatConvertedBitmap(
-                            bitmap, System.Windows.Media.PixelFormats.Bgr32, null, 0);
-                    }
-                    bitmap.Freeze();
-                    return bitmap;
+                    bitmap = new System.Windows.Media.Imaging.FormatConvertedBitmap(
+                        bitmap, System.Windows.Media.PixelFormats.Bgr32, null, 0);
                 }
-            }
-            catch (Exception ex)
-            {
-                System.Diagnostics.Debug.WriteLine($"[Client] JPEG decode failed: {ex.Message}");
-                return null;
-            }
-        }
 
-        /// <summary>
-        /// 把解码后的区域贴到画布上。服务端只发变化区域，所以这里必须按坐标合成，
-        /// 不能整张替换。
-        /// </summary>
-        private void ShowDecodedFrame(TileFrame tile)
-        {
+                width = bitmap.PixelWidth;
+                height = bitmap.PixelHeight;
+                // 在解码线程上完成像素转换。跨线程只交付普通字节，避免 WPF 延迟解码占用 UI。
+                int length = checked(width * height * 4);
+                if (_decodedPixels == null || _decodedPixels.Length < length)
+                    _decodedPixels = new byte[length];
+                bitmap.CopyPixels(_decodedPixels, width * 4, 0);
+            }
+
             if (_isClosing || Dispatcher.HasShutdownStarted)
                 return;
 
-            try
+            if (!_hasReceivedFrame)
             {
-                Dispatcher.BeginInvoke(new Action(() =>
-                {
-                    if (_isClosing)
-                        return;
-
-                    var bitmap = tile.Bitmap;
-                    var canvas = EnsureCanvas(bitmap.PixelWidth, bitmap.PixelHeight, tile.X, tile.Y);
-                    if (canvas == null)
-                        return;
-
-                    // 解码线程已统一为 Bgr32，每个像素占 4 字节。
-                    var stride = bitmap.PixelWidth * 4;
-                    var pixels = new byte[stride * bitmap.PixelHeight];
-                    bitmap.CopyPixels(pixels, stride, 0);
-
-                    canvas.WritePixels(
-                        new Int32Rect(0, 0, bitmap.PixelWidth, bitmap.PixelHeight),
-                        pixels,
-                        stride,
-                        tile.X,
-                        tile.Y);
-
-                    // FPS 只统计真正画到屏幕上的帧，协议控制帧不计入。
-                    Interlocked.Increment(ref _displayedFrameCount);
-
-                    if (!_hasReceivedFrame)
-                    {
-                        _hasReceivedFrame = true;
-                        StatusText.Visibility = Visibility.Collapsed;
-                    }
-                }), System.Windows.Threading.DispatcherPriority.Render);
+                FrameDiagnostics.RecordEvent($"控制端首帧解码 {width}x{height}，JPEG {tile.Jpeg.Length} 字节，" +
+                    FrameDiagnostics.DescribePixels(_decodedPixels, width, height));
             }
-            catch (Exception ex)
+
+            // 一次只提交一帧。写入完成后才复用缓冲区，UI 忙时不积压整屏图像。
+            Dispatcher.Invoke(() => DisplayPixels(tile, width, height),
+                System.Windows.Threading.DispatcherPriority.Render);
+            if (Interlocked.Read(ref _totalDisplayed) == 1)
+                FrameDiagnostics.RecordEvent("控制端首帧已写入画布");
+        }
+
+        private void DisplayPixels(TileFrame tile, int width, int height)
+        {
+            if (_isClosing)
+                return;
+
+            var canvas = EnsureCanvas(width, height, tile.X, tile.Y);
+            canvas.WritePixels(new Int32Rect(0, 0, width, height), _decodedPixels, width * 4, tile.X, tile.Y);
+            Interlocked.Increment(ref _displayedFrameCount);
+            Interlocked.Increment(ref _totalDisplayed);
+            if (!_hasReceivedFrame)
             {
-                System.Diagnostics.Debug.WriteLine($"[Client] Show frame failed: {ex.Message}");
+                _hasReceivedFrame = true;
+                StatusText.Visibility = Visibility.Collapsed;
             }
         }
 
@@ -500,6 +483,8 @@ namespace LocalRemoteDesktop
         private void OnDisconnected()
         {
             _isConnected = false;
+            FrameDiagnostics.RecordEvent($"控制端断开，收图 {Interlocked.Read(ref _receivedImageCount)}，" +
+                $"已显示 {Interlocked.Read(ref _totalDisplayed)}");
             SetFileReply(FileReplyKind.Failed, "连接已断开");
             if (_isClosing || Dispatcher.HasShutdownStarted)
                 return;
@@ -549,6 +534,7 @@ namespace LocalRemoteDesktop
 
             _remoteWidth = w;
             _remoteHeight = h;
+            FrameDiagnostics.RecordEvent($"控制端收到分辨率 {w}x{h}");
         }
 
         private void HandleTileEnd()
@@ -580,6 +566,20 @@ namespace LocalRemoteDesktop
 
         private void UpdateStats(object sender, EventArgs e)
         {
+            // 两端同时发起连接或通过主机名连接时，弹窗里的地址检查可能早于入站会话。
+            var app = Application.Current as App;
+            if (_isConnected && !_isClosing && app != null && _targetPort == App.DefaultPort)
+            {
+                var warning = App.GetReverseConnectionWarning(_client.RemoteAddress, app.CurrentClientAddress);
+                if (warning != null)
+                {
+                    FrameDiagnostics.RecordEvent("检测到桌面循环，已关闭反向查看窗口");
+                    Close();
+                    MessageBox.Show(app.MainWindow, warning, "防止画面循环", MessageBoxButton.OK, MessageBoxImage.Warning);
+                    return;
+                }
+            }
+
             var elapsedTicks = _latencyWatch.ElapsedTicks - _statsWindowStartTicks;
             var elapsedSeconds = (double)elapsedTicks / System.Diagnostics.Stopwatch.Frequency;
             if (elapsedSeconds <= 0) return;
@@ -593,7 +593,8 @@ namespace LocalRemoteDesktop
             StatsFps.Text = $"FPS: {fps}";
             StatsBandwidth.Text = $"带宽: {kbps:F0} KB/s";
             StatsLatency.Text = $"RTT: {_roundTripMilliseconds}ms";
-            StatsResolution.Text = $"{_remoteWidth}x{_remoteHeight}";
+            StatsResolution.Text = $"{_remoteWidth}x{_remoteHeight}   收图 {Interlocked.Read(ref _receivedImageCount)}" +
+                $" / 显示 {Interlocked.Read(ref _totalDisplayed)}";
 
             _statsWindowStartTicks = _latencyWatch.ElapsedTicks;
         }
@@ -1207,6 +1208,8 @@ namespace LocalRemoteDesktop
         {
             _isClosing = true;
             _isConnected = false;
+            lock (_pendingFrameLock)
+                Monitor.PulseAll(_pendingFrameLock);
 
             _statsTimer?.Stop();
             if (_statsTimer != null)

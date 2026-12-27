@@ -44,16 +44,43 @@ namespace LocalRemoteDesktop.Utils
         private static int _frameCount;
         private static long _pixelBytes;
         private static long _jpegBytes;
+        private static string _captureMode;
 
         /// <summary>日志放在 exe 所在目录，便于现场直接找到，也不写进 C 盘用户目录。</summary>
         private static readonly string LogPath = Path.Combine(
             AppDomain.CurrentDomain.BaseDirectory, "frames.log");
 
-        /// <summary>只在创建采集资源时记录，便于区分浮点 HDR 与普通 BGRA 画面。</summary>
-        internal static void RecordCaptureMode(string message)
+        /// <summary>记录会话、采集方式和首帧结果，不写入图像内容。</summary>
+        internal static void RecordEvent(string message)
         {
             lock (SyncRoot)
                 AppendLog($"{DateTime.Now:yyyy-MM-dd HH:mm:ss}  {message}{Environment.NewLine}");
+        }
+
+        internal static void SetCaptureMode(string mode)
+        {
+            lock (SyncRoot)
+                _captureMode = mode;
+        }
+
+        /// <summary>只统计首帧亮度范围，区分源图纯白与显示失败，不保存桌面像素。</summary>
+        internal static string DescribePixels(byte[] pixels, int width, int height)
+        {
+            int minimum = 255;
+            int maximum = 0;
+            int rowStep = Math.Max(1, height / 64);
+            int columnStep = Math.Max(1, width / 64);
+            for (int row = 0; row < height; row += rowStep)
+            {
+                for (int column = 0; column < width; column += columnStep)
+                {
+                    int offset = (row * width + column) * 4;
+                    int brightness = (pixels[offset] + pixels[offset + 1] + pixels[offset + 2]) / 3;
+                    minimum = Math.Min(minimum, brightness);
+                    maximum = Math.Max(maximum, brightness);
+                }
+            }
+            return $"亮度采样 {minimum}–{maximum}";
         }
 
         /// <summary>记录一帧的耗时。tiles 用于统计变化面积和压缩后的体积。</summary>
@@ -116,18 +143,21 @@ namespace LocalRemoteDesktop.Utils
             var builder = new StringBuilder();
             builder.AppendLine(
                 $"{DateTime.Now:HH:mm:ss}  {seconds:F1}s  帧数={_frameCount}  " +
-                $"实际帧率={fps:F1}fps");
+                $"采集帧率={fps:F1}fps  {_captureMode}");
             builder.AppendLine(
                 $"  采集+编码: 平均={Average(CaptureSamples):F1}ms  " +
                 $"中位={Percentile(CaptureSamples, 50)}ms  " +
                 $"P95={Percentile(CaptureSamples, 95)}ms  最大={Max(CaptureSamples)}ms");
             builder.AppendLine(
-                $"  发送:      平均={Average(SendSamples):F1}ms  " +
+                $"  发送入队:  平均={Average(SendSamples):F1}ms  " +
                 $"中位={Percentile(SendSamples, 50)}ms  " +
                 $"P95={Percentile(SendSamples, 95)}ms  最大={Max(SendSamples)}ms");
 
             if (_acquireSamples.Count > 0)
             {
+                _acquireSamples.Sort();
+                _copySamples.Sort();
+                _encodeSamples.Sort();
                 builder.AppendLine(
                     $"  阶段分解(中位): DXGI取帧={Percentile(_acquireSamples, 50)}ms  " +
                     $"CPU拷贝={Percentile(_copySamples, 50)}ms  " +

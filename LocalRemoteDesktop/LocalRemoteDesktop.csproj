@@ -6,6 +6,7 @@
     <UseWindowsForms>true</UseWindowsForms>
     <RootNamespace>LocalRemoteDesktop</RootNamespace>
     <AssemblyName>LocalRemoteDesktop</AssemblyName>
+    <Version>2.1.1</Version>
     <AutoGenerateBindingRedirects>true</AutoGenerateBindingRedirects>
     <ApplicationManifest>app.manifest</ApplicationManifest>
   </PropertyGroup>

@@ -26,6 +26,7 @@ namespace LocalRemoteDesktop.Capture
         private OutputDuplication _duplication;
         private Texture2D _stagingTex;
         private HdrConverter _hdrConverter;
+        private string _deviceName;
         private byte[] _pixelBuffer; // 复用的像素缓冲区，避免每帧分配 8MB
         private int _adapterOutputIndex = -1;
         private bool _frameAcquired;
@@ -65,7 +66,7 @@ namespace LocalRemoteDesktop.Capture
             }
             catch (Exception ex)
             {
-                System.Diagnostics.Debug.WriteLine($"[DXGICapture] Init: {ex.Message}");
+                Utils.FrameDiagnostics.RecordEvent($"DXGI 初始化失败，使用 GDI：{ex.Message}");
                 DisposeCaptureResources();
                 return false;
             }
@@ -82,37 +83,32 @@ namespace LocalRemoteDesktop.Capture
             using (var output = adapter.GetOutput(_adapterOutputIndex))
             using (var output1 = output.QueryInterface<Output1>())
             {
-                if (!TryCreateHdrDuplication(output))
+                if (!TryCreateFloatDuplication(output))
                     _duplication = output1.DuplicateOutput(_device);
             }
         }
 
-        private bool TryCreateHdrDuplication(Output output)
+        private bool TryCreateFloatDuplication(Output output)
         {
-            // 10 位输出也可能是 SDR，必须按实际色彩空间判断。旧系统没有 Output6。
-            using (var output6 = output.QueryInterfaceOrNull<Output6>())
+            // 驱动报告的显示器色彩空间与桌面纹理格式可能不同。先保留浮点格式的机会，
+            // 最终根据实际取得的纹理决定是否转换，普通 BGRA 画面不会重复校色。
+            using (var output5 = output.QueryInterfaceOrNull<Output5>())
             {
-                if (output6 == null)
-                    return false;
-
-                var description = output6.Description1;
-                if (description.ColorSpace != ColorSpaceType.RgbFullG2084NoneP2020)
+                if (output5 == null)
                     return false;
 
                 var formats = new[] { Format.R16G16B16A16_Float, Format.B8G8R8A8_UNorm };
                 try
                 {
-                    _duplication = output6.DuplicateOutput1(_device, 0, formats.Length, formats);
+                    _duplication = output5.DuplicateOutput1(_device, 0, formats.Length, formats);
                 }
                 catch (SharpDXException ex)
                 {
-                    Utils.FrameDiagnostics.RecordCaptureMode($"HDR 浮点采集不可用，回退 BGRA，错误码 {ex.ResultCode}");
+                    Utils.FrameDiagnostics.RecordEvent($"HDR 浮点采集不可用，回退 BGRA，错误码 {ex.ResultCode}");
                     return false;
                 }
 
-                double whiteScale = DisplayWhiteLevel.GetWhiteScale(description.DeviceName);
-                _hdrConverter = new HdrConverter(whiteScale);
-                Utils.FrameDiagnostics.RecordCaptureMode($"HDR 显示器，SDR 白色亮度 {whiteScale * 80:F1} 尼特");
+                _deviceName = output.Description.DeviceName;
                 return true;
             }
         }
@@ -216,7 +212,8 @@ namespace LocalRemoteDesktop.Capture
 
                 acquiredThisCall = true;
                 _frameAcquired = true;
-                if (resource == null)
+                // 只有鼠标更新的通知不能用来初始化桌面底图。
+                if (resource == null || (_stagingTex == null && frameInfo.LastPresentTime == 0))
                 {
                     ReleaseFrameNoThrow();
                     return false;
@@ -236,7 +233,15 @@ namespace LocalRemoteDesktop.Capture
                         Width = desc.Width;
                         Height = desc.Height;
                         sizeChanged = true;
-                        Utils.FrameDiagnostics.RecordCaptureMode($"DXGI {Width}x{Height}，像素格式 {desc.Format}");
+                        string mode = $"DXGI {Width}x{Height} {desc.Format}";
+                        if (desc.Format == Format.R16G16B16A16_Float)
+                        {
+                            double whiteScale = DisplayWhiteLevel.GetWhiteScale(_deviceName);
+                            _hdrConverter = new HdrConverter(whiteScale);
+                            mode += $" HDR 转换，SDR 白点 {whiteScale * 80:F1} 尼特";
+                        }
+                        Utils.FrameDiagnostics.SetCaptureMode(mode);
+                        Utils.FrameDiagnostics.RecordEvent(mode);
                     }
 
                     var region = ComputeDirtyRegion(frameInfo, desc.Width, desc.Height);

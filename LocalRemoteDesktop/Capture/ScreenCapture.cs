@@ -37,6 +37,7 @@ namespace LocalRemoteDesktop.Capture
 
         private DXGICapture _dxgiCapture;
         private bool _firstFrame = true;
+        private bool _hasReportedGdiError;
         private DateTime _nextDxgiRetryUtc = DateTime.MinValue;
         private static readonly TimeSpan DxgiRetryDelay = TimeSpan.FromSeconds(5);
 
@@ -145,6 +146,7 @@ namespace LocalRemoteDesktop.Capture
                     if (!_dxgiCapture.Initialize(_monitorIndex))
                     {
                         // DXGI 不可用时回退 GDI，并限流重试，避免每帧反复创建设备。
+                        Utils.FrameDiagnostics.SetCaptureMode("GDI");
                         _dxgiCapture.Dispose();
                         _dxgiCapture = null;
                         _nextDxgiRetryUtc = now.Add(DxgiRetryDelay);
@@ -158,7 +160,8 @@ namespace LocalRemoteDesktop.Capture
                 if (!_dxgiCapture.TryAcquireNextFrame(
                     out byte[] pixels, out bool sizeChanged, out SharpDX.Mathematics.Interop.RawRectangle dirtyRect))
                 {
-                    return result; // 无新帧，等待下一个 vsync
+                    // 静止桌面重连时 DXGI 可能只返回超时，用一次实时截图补齐底图。
+                    return _firstFrame ? FallbackCapture() : result;
                 }
 
                 try
@@ -175,13 +178,20 @@ namespace LocalRemoteDesktop.Capture
                         dirtyRect.Right <= dirtyRect.Left || dirtyRect.Bottom <= dirtyRect.Top;
 
                     if (sizeChanged || _firstFrame)
+                    {
                         SizeChanged = true;
+                        Utils.FrameDiagnostics.RecordEvent($"被控端 DXGI 首帧 {width}x{height}，" +
+                            Utils.FrameDiagnostics.DescribePixels(pixels, width, height));
+                    }
 
                     if (isFullFrame)
                     {
                         var region = new SharpDX.Mathematics.Interop.RawRectangle
                         {
-                            Left = 0, Top = 0, Right = width, Bottom = height
+                            Left = 0,
+                            Top = 0,
+                            Right = width,
+                            Bottom = height
                         };
 
                         byte[] jpeg = EncodeJpeg(pixels, width, height, region);
@@ -295,9 +305,21 @@ namespace LocalRemoteDesktop.Capture
 
                     byte[] jpeg = JpegEncode(bmp);
                     result.Add(new TileInfo { X = 0, Y = 0, Width = w, Height = h, JpegData = jpeg });
+                    if (_firstFrame || _hasReportedGdiError)
+                    {
+                        SizeChanged = true;
+                        Utils.FrameDiagnostics.RecordEvent($"被控端 GDI 截图 {w}x{h}，JPEG {jpeg.Length} 字节");
+                    }
+                    _firstFrame = false;
+                    _hasReportedGdiError = false;
                 }
             }
-            catch { }
+            catch (Exception ex)
+            {
+                if (!_hasReportedGdiError)
+                    Utils.FrameDiagnostics.RecordEvent($"被控端 GDI 截图失败：{ex.Message}");
+                _hasReportedGdiError = true;
+            }
             return result;
         }
 

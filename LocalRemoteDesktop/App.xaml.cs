@@ -1,6 +1,7 @@
 using System;
 using System.Linq;
 using System.Net;
+using System.Net.NetworkInformation;
 using System.Net.Sockets;
 using System.Windows;
 using LocalRemoteDesktop.Capture;
@@ -17,6 +18,7 @@ namespace LocalRemoteDesktop
     public partial class App : Application
     {
         internal const int DefaultPort = 8932;
+        internal static readonly string DisplayVersion = typeof(App).Assembly.GetName().Version.ToString(3);
 
         private ServerRunner _serverRunner;
         private SingleInstanceGuard _instanceGuard;
@@ -138,30 +140,84 @@ namespace LocalRemoteDesktop
 
         internal static string GetLocalAddressText()
         {
-            var addresses = GetLocalIPv4Addresses();
-            if (addresses.Length == 0)
-                return "未检测到局域网地址";
-
-            return string.Join("\n", addresses.Select(a => $"{a}:{DefaultPort}"));
-        }
-
-        private static string[] GetLocalIPv4Addresses()
-        {
             try
             {
-                return Dns.GetHostEntry(Dns.GetHostName())
-                    .AddressList
-                    .Where(a => a.AddressFamily == AddressFamily.InterNetwork &&
-                                !IPAddress.IsLoopback(a))
-                    .Select(a => a.ToString())
-                    .ToArray();
+                // 带默认网关的网卡优先，标明网卡名称，避免把 VMware 等虚拟地址当成 WLAN。
+                var addresses = GetLocalAddresses();
+                if (addresses.Length == 0)
+                    return "未检测到局域网地址";
+
+                return string.Join("\n", addresses.Select(item =>
+                    $"{item.address}:{DefaultPort}  ({item.name})"));
             }
-            catch (Exception ex)
+            catch (NetworkInformationException ex)
             {
-                System.Diagnostics.Debug.WriteLine(
-                    $"[App] GetLocalIPv4Addresses failed: {ex.Message}");
-                return Array.Empty<string>();
+                System.Diagnostics.Debug.WriteLine($"[App] 读取网卡失败：{ex.Message}");
+                return "无法读取网卡地址";
             }
+        }
+
+        private static (IPAddress address, string name)[] GetLocalAddresses()
+        {
+            var addresses = new System.Collections.Generic.List<(IPAddress address, string name)>();
+            foreach (var adapter in NetworkInterface.GetAllNetworkInterfaces())
+            {
+                if (adapter.OperationalStatus != OperationalStatus.Up ||
+                    adapter.NetworkInterfaceType == NetworkInterfaceType.Loopback)
+                    continue;
+
+                var properties = adapter.GetIPProperties();
+                bool hasGateway = properties.GatewayAddresses.Any(gateway =>
+                    gateway.Address.AddressFamily == AddressFamily.InterNetwork);
+                foreach (var unicast in properties.UnicastAddresses)
+                {
+                    if (unicast.Address.AddressFamily != AddressFamily.InterNetwork)
+                        continue;
+
+                    if (hasGateway)
+                        addresses.Insert(0, (unicast.Address, adapter.Name));
+                    else
+                        addresses.Add((unicast.Address, adapter.Name));
+                }
+            }
+            return addresses.ToArray();
+        }
+
+        internal string GetLoopWarning(string host, int port)
+        {
+            if (port != DefaultPort)
+                return null;
+
+            const string SELF_WARNING = "这是本机地址，会重复显示自己的桌面。请输入另一台电脑的局域网地址。";
+            if (string.Equals(host, "localhost", StringComparison.OrdinalIgnoreCase) ||
+                string.Equals(host, Environment.MachineName, StringComparison.OrdinalIgnoreCase))
+                return SELF_WARNING;
+
+            if (!IPAddress.TryParse(host, out var target))
+                return null;
+
+            if (IPAddress.IsLoopback(target) || target.Equals(IPAddress.Any))
+                return SELF_WARNING;
+
+            try
+            {
+                if (GetLocalAddresses().Any(item => item.address.Equals(target)))
+                    return SELF_WARNING;
+            }
+            catch (NetworkInformationException ex)
+            {
+                System.Diagnostics.Debug.WriteLine($"[App] 本机地址检查失败：{ex.Message}");
+            }
+
+            return GetReverseConnectionWarning(target.ToString(), CurrentClientAddress);
+        }
+
+        internal static string GetReverseConnectionWarning(string target, string incomingClient)
+        {
+            // 连接进来的端口是临时端口，只比较完整 IPv4 地址。
+            if (incomingClient != null && incomingClient.StartsWith(target + ":", StringComparison.Ordinal))
+                return $"电脑 {target} 正在查看本机。请先在对方的远程窗口按 Esc 断开，再反向连接。";
+            return null;
         }
 
         internal static bool IsAutoStartEnabled()

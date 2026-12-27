@@ -104,7 +104,7 @@ namespace LocalRemoteDesktop.Capture
 
         private static double UseReferenceWhite(int result)
         {
-            Utils.FrameDiagnostics.RecordCaptureMode($"未取得 SDR 白色亮度，使用 scRGB 参考白，Win32={result}");
+            Utils.FrameDiagnostics.RecordEvent($"未取得 SDR 白色亮度，使用 scRGB 参考白，Win32={result}");
             return 1.0;
         }
     }
