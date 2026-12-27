@@ -26,7 +26,6 @@ namespace LocalRemoteDesktop
         private Thread _captureThread;
         private int _clipboardPollInProgress;
         private volatile bool _running;
-        private bool _screenInfoSent; // 是否已发送分辨率信息，分辨率变化后重置
         private readonly object _disposeLock = new object();
         private bool _disposed;
 
@@ -39,10 +38,10 @@ namespace LocalRemoteDesktop
             _server = new RemoteServer();
             _capture = new ScreenCapture(jpegQuality, monitorIndex);
             _running = true;
-            _screenInfoSent = false;
 
             _server.FrameReceived += OnFrameReceived;
             _server.SessionStarted += OnSessionStarted;
+            _server.SessionEnded += OnSessionEnded;
             _server.Start(port);
 
             // 专用采集线程：编码完立刻采下一帧，没有 Timer 的调度开销。
@@ -65,7 +64,6 @@ namespace LocalRemoteDesktop
         public void SwitchToMonitor(int monitorIndex)
         {
             _capture?.SetMonitor(monitorIndex);
-            _screenInfoSent = false;
         }
 
         /// <summary>运行时修改 JPEG 质量（10-100），下一帧生效。</summary>
@@ -99,17 +97,15 @@ namespace LocalRemoteDesktop
             {
                 try
                 {
-                    if (!_server.IsConnected)
+                    long sessionId = _server.CurrentSessionId;
+                    if (sessionId == 0)
                     {
-                        // 断线后既不能留下按下的键鼠，也不能留下半截的接收文件。
-                        EndSessionState(null);
-                        AbortActiveFileTransfer(false, null);
                         Thread.Sleep(IdleDelayMilliseconds);
                         continue;
                     }
 
                     var captureWatch = System.Diagnostics.Stopwatch.StartNew();
-                    var tiles = _capture.CaptureChangedTiles();
+                    var tiles = _capture.CaptureChangedTiles(out int width, out int height);
                     captureWatch.Stop();
 
                     if (tiles.Count == 0)
@@ -120,22 +116,17 @@ namespace LocalRemoteDesktop
                         continue;
                     }
 
-                    var (w, h) = _capture.GetScreenSize();
-                    if (_capture.SizeChanged || !_screenInfoSent)
+                    if (_server.CurrentSessionId != sessionId)
                     {
-                        var info = new byte[4];
-                        Buffer.BlockCopy(BitConverter.GetBytes(w), 0, info, 0, 2);
-                        Buffer.BlockCopy(BitConverter.GetBytes(h), 0, info, 2, 2);
-                        _screenInfoSent = true;
-                        _capture.ResetSizeChanged();
-                        _server.Send(new ProtocolFrame(FrameType.ScreenInfo, info));
+                        // 旧采集任务可能消耗了新连接的首次整屏请求。
+                        _capture.RequestFullFrame();
+                        continue;
                     }
 
-                    // 只有完整桌面才能替换尚未发送的底图。
                     var sendWatch = System.Diagnostics.Stopwatch.StartNew();
                     var first = tiles[0];
-                    bool isFullFrame = first.X == 0 && first.Y == 0 && first.Width == w && first.Height == h;
-                    EnqueueFrame(new PendingFrame(tiles), isFullFrame);
+                    bool isFullFrame = first.X == 0 && first.Y == 0 && first.Width == width && first.Height == height;
+                    EnqueueFrame(new PendingFrame(sessionId, width, height, tiles), isFullFrame);
                     sendWatch.Stop();
 
                     FrameDiagnostics.Record(
@@ -143,6 +134,7 @@ namespace LocalRemoteDesktop
                 }
                 catch (Exception ex)
                 {
+                    _capture.RequestFullFrame();
                     System.Diagnostics.Debug.WriteLine(
                         $"[Server] Capture loop error: {ex.Message}");
                     Thread.Sleep(IdleDelayMilliseconds);
@@ -155,8 +147,15 @@ namespace LocalRemoteDesktop
         /// <summary>等待发送的一帧画面。</summary>
         private sealed class PendingFrame
         {
-            internal PendingFrame(IList<ScreenCapture.TileInfo> tiles)
+            internal long SessionId { get; }
+            internal int Width { get; }
+            internal int Height { get; }
+
+            internal PendingFrame(long sessionId, int width, int height, IList<ScreenCapture.TileInfo> tiles)
             {
+                SessionId = sessionId;
+                Width = width;
+                Height = height;
                 Tiles = tiles;
             }
 
@@ -180,6 +179,8 @@ namespace LocalRemoteDesktop
                     Monitor.Wait(_frameQueueLock, 100);
                 if (!_running)
                     return;
+                if (_server.CurrentSessionId != frame.SessionId)
+                    return;
                 _pendingFrame = frame;
             }
 
@@ -199,6 +200,8 @@ namespace LocalRemoteDesktop
 
         private void FrameSenderLoop()
         {
+            long sentSessionId = 0;
+            int sentWidth = 0, sentHeight = 0;
             while (_frameSenderRunning)
             {
                 _frameQueued.WaitOne(100);
@@ -216,13 +219,29 @@ namespace LocalRemoteDesktop
 
                 try
                 {
-                    foreach (var tile in frame.Tiles)
+                    // 分辨率和对应底图由同一线程依次发送，旧图不能越过新分辨率。
+                    long sessionId = frame.SessionId;
+                    if (sentSessionId != sessionId || sentWidth != frame.Width || sentHeight != frame.Height)
                     {
-                        _server.Send(ProtocolFrame.CreateTile(
-                            tile.X, tile.Y, tile.Width, tile.Height, tile.JpegData));
+                        var info = new byte[4];
+                        Buffer.BlockCopy(BitConverter.GetBytes(frame.Width), 0, info, 0, 2);
+                        Buffer.BlockCopy(BitConverter.GetBytes(frame.Height), 0, info, 2, 2);
+                        if (!_server.SendForSession(sessionId, new ProtocolFrame(FrameType.ScreenInfo, info)))
+                            continue;
+
+                        sentSessionId = sessionId;
+                        sentWidth = frame.Width;
+                        sentHeight = frame.Height;
                     }
 
-                    _server.Send(new ProtocolFrame(FrameType.TileEnd, Array.Empty<byte>()));
+                    foreach (var tile in frame.Tiles)
+                    {
+                        var image = ProtocolFrame.CreateTile(tile.X, tile.Y, tile.Width, tile.Height, tile.JpegData);
+                        if (!_server.SendForSession(sessionId, image))
+                            break;
+                    }
+
+                    _server.SendForSession(sessionId, new ProtocolFrame(FrameType.TileEnd, Array.Empty<byte>()));
                 }
                 catch (Exception ex)
                 {
@@ -304,6 +323,10 @@ namespace LocalRemoteDesktop
                         break;
 
                     // ---- 心跳回显 ----
+                    case FrameType.RequestFullFrame:
+                        _capture.RequestFullFrame();
+                        break;
+
                     case FrameType.Heartbeat:
                         _server?.Send(new ProtocolFrame(FrameType.Heartbeat, frame.Payload));
                         break;
@@ -406,12 +429,22 @@ namespace LocalRemoteDesktop
             }
 
             _capture.RequestFullFrame();
-            _screenInfoSent = false;
             System.Diagnostics.Debug.WriteLine(
                 $"[Server] Session started with permissions {permissions}");
         }
 
         #endregion
+
+        private void OnSessionEnded()
+        {
+            lock (_frameQueueLock)
+            {
+                _pendingFrame = null;
+                Monitor.PulseAll(_frameQueueLock);
+            }
+            EndSessionState("连接已断开");
+            AbortActiveFileTransfer(false, null);
+        }
 
         #region 文件接收
 
@@ -807,7 +840,8 @@ namespace LocalRemoteDesktop
         {
             _clipboardTimer = new Timer(_ =>
             {
-                if (!_running || !_server.IsConnected) return;
+                long sessionId = _server.CurrentSessionId;
+                if (!_running || sessionId == 0) return;
                 if (!HasPermission(SessionPermissions.SyncClipboard)) return;
                 if (Interlocked.Exchange(ref _clipboardPollInProgress, 1) != 0)
                     return;
@@ -826,7 +860,7 @@ namespace LocalRemoteDesktop
                                 {
                                     _lastServerClipboard = text;
                                     var payload = System.Text.Encoding.UTF8.GetBytes(text);
-                                    _server?.Send(new ProtocolFrame(FrameType.ClipboardText, payload));
+                                    _server.SendForSession(sessionId, new ProtocolFrame(FrameType.ClipboardText, payload));
                                 }
                             }
                         }
@@ -899,6 +933,7 @@ namespace LocalRemoteDesktop
                 {
                     _server.FrameReceived -= OnFrameReceived;
                     _server.SessionStarted -= OnSessionStarted;
+                    _server.SessionEnded -= OnSessionEnded;
                 }
                 _server?.Dispose();
                 _capture?.Dispose();

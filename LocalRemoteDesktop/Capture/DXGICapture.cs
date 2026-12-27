@@ -3,6 +3,7 @@ using System.Runtime.InteropServices;
 using SharpDX;
 using SharpDX.Direct3D11;
 using SharpDX.DXGI;
+using RawRectangle = SharpDX.Mathematics.Interop.RawRectangle;
 using Device = SharpDX.Direct3D11.Device;
 using MapFlags = SharpDX.Direct3D11.MapFlags;
 using Resource = SharpDX.DXGI.Resource;
@@ -30,6 +31,10 @@ namespace LocalRemoteDesktop.Capture
         private byte[] _pixelBuffer; // 复用的像素缓冲区，避免每帧分配 8MB
         private int _adapterOutputIndex = -1;
         private bool _frameAcquired;
+        private static readonly int MoveRectBytes = Marshal.SizeOf<OutputDuplicateMoveRectangle>();
+        private static readonly int DirtyRectBytes = Marshal.SizeOf<RawRectangle>();
+        private OutputDuplicateMoveRectangle[] _moveRects = Array.Empty<OutputDuplicateMoveRectangle>();
+        private RawRectangle[] _dirtyRects = Array.Empty<RawRectangle>();
         private bool _disposed;
 
         public int Width { get; private set; }
@@ -178,6 +183,12 @@ namespace LocalRemoteDesktop.Capture
             out bool sizeChanged,
             out SharpDX.Mathematics.Interop.RawRectangle dirtyRect)
         {
+            return TryAcquireNextFrame(false, out pixels, out sizeChanged, out dirtyRect);
+        }
+
+        internal bool TryAcquireNextFrame(bool forceFullFrame, out byte[] pixels,
+            out bool sizeChanged, out RawRectangle dirtyRect)
+        {
             pixels = null;
             sizeChanged = false;
             dirtyRect = new SharpDX.Mathematics.Interop.RawRectangle();
@@ -245,7 +256,8 @@ namespace LocalRemoteDesktop.Capture
                     }
 
                     var region = ComputeDirtyRegion(frameInfo, desc.Width, desc.Height);
-                    var isFullFrame = sizeChanged || IsEmpty(region);
+                    // 重连或补图时必须重新读取整张纹理，防止复用失效的局部缓存。
+                    var isFullFrame = forceFullFrame || sizeChanged || IsEmpty(region);
 
                     // GPU 端拷贝：尺寸变化时必须整屏，否则只拷贝脏区域
                     if (isFullFrame)
@@ -367,30 +379,28 @@ namespace LocalRemoteDesktop.Capture
 
             try
             {
-                int moveRectSize = 0;
-                _duplication.GetFrameMoveRects(0, null, out moveRectSize);
-                if (moveRectSize > 0)
-                {
-                    var moveRects = new OutputDuplicateMoveRectangle[moveRectSize];
-                    int required;
-                    _duplication.GetFrameMoveRects(moveRectSize, moveRects, out required);
-                    foreach (var moveRect in moveRects)
-                    {
-                        // 目标位置是内容将被绘制到的位置，源位置不需要重绘。
-                        Accumulate(moveRect.DestinationRect, ref left, ref top, ref right, ref bottom);
-                    }
-                }
+                // DXGI 提供的是两类矩形合计的字节数。分别按此上限复用数组，
+                // 避免用空缓冲区探测时触发 DXGI_ERROR_MORE_DATA。
+                int bytes = frameInfo.TotalMetadataBufferSize;
+                int moveCapacity = (bytes + MoveRectBytes - 1) / MoveRectBytes;
+                int dirtyCapacity = (bytes + DirtyRectBytes - 1) / DirtyRectBytes;
+                if (_moveRects.Length < moveCapacity)
+                    _moveRects = new OutputDuplicateMoveRectangle[moveCapacity];
+                if (_dirtyRects.Length < dirtyCapacity)
+                    _dirtyRects = new RawRectangle[dirtyCapacity];
 
-                int dirtyRectSize = 0;
-                _duplication.GetFrameDirtyRects(0, null, out dirtyRectSize);
-                if (dirtyRectSize > 0)
-                {
-                    var dirtyRects = new SharpDX.Mathematics.Interop.RawRectangle[dirtyRectSize];
-                    int required;
-                    _duplication.GetFrameDirtyRects(dirtyRectSize, dirtyRects, out required);
-                    foreach (var dirtyRect in dirtyRects)
-                        Accumulate(dirtyRect, ref left, ref top, ref right, ref bottom);
-                }
+                _duplication.GetFrameMoveRects(bytes, _moveRects, out int moveBytes);
+                _duplication.GetFrameDirtyRects(bytes, _dirtyRects, out int dirtyBytes);
+                if (moveBytes < 0 || dirtyBytes < 0 || moveBytes > bytes || dirtyBytes > bytes ||
+                    moveBytes % MoveRectBytes != 0 || dirtyBytes % DirtyRectBytes != 0)
+                    return new RawRectangle();
+
+                // 只读本帧实际返回的部分，数组尾部可能仍然保存上一帧的矩形。
+                for (int i = 0; i < moveBytes / MoveRectBytes; i++)
+                    Accumulate(_moveRects[i].DestinationRect, ref left, ref top, ref right, ref bottom);
+
+                for (int i = 0; i < dirtyBytes / DirtyRectBytes; i++)
+                    Accumulate(_dirtyRects[i], ref left, ref top, ref right, ref bottom);
             }
             catch (SharpDXException ex)
             {

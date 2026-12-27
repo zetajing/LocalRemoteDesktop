@@ -44,6 +44,8 @@ namespace LocalRemoteDesktop
         private byte[] _decodedPixels;
         private volatile bool _hasReceivedFrame;
         private int _hasReportedFrameError;
+        private int _screenVersion;
+        private int _needsFullFrame;
 
         public ClientWindow(string host, int port)
         {
@@ -88,10 +90,14 @@ namespace LocalRemoteDesktop
             {
                 if (_isConnected)
                 {
+                    // 补图失败时随心跳重试，避免连续坏帧引起请求风暴。
+                    if (Volatile.Read(ref _needsFullFrame) != 0)
+                        _client?.QueueCommand(new ProtocolFrame(FrameType.RequestFullFrame, Array.Empty<byte>()));
+
                     _lastHeartbeatSentAt = _latencyWatch.ElapsedTicks;
                     // payload: 8 字节 Stopwatch ticks
                     var ts = BitConverter.GetBytes(_lastHeartbeatSentAt);
-                    _client?.Send(new ProtocolFrame(FrameType.Heartbeat, ts));
+                    _client?.QueueCommand(new ProtocolFrame(FrameType.Heartbeat, ts));
                 }
             };
             _heartbeatTimer.Start();
@@ -167,11 +173,13 @@ namespace LocalRemoteDesktop
                         return;
                     }
 
-                    _isConnected = true;
+                    _isConnected = _client.IsConnected;
+                    if (!_isConnected)
+                        return;
                     Dispatcher.Invoke(() =>
                     {
                         // 接收线程可能已经显示了首帧或报告了解码错误。
-                        if (_hasReceivedFrame || Volatile.Read(ref _hasReportedFrameError) != 0)
+                        if (!_isConnected || _hasReceivedFrame || Volatile.Read(ref _hasReportedFrameError) != 0)
                             return;
 
                         StatusText.Text = "已连接 — 正在接收画面";
@@ -291,7 +299,7 @@ namespace LocalRemoteDesktop
             TileFrame pending;
             if (HasJpegHeader(payload, 0))
             {
-                pending = new TileFrame(0, 0, payload);
+                pending = new TileFrame(_screenVersion, 0, 0, _remoteWidth, _remoteHeight, payload);
             }
             else if (HasJpegHeader(payload, ProtocolFrame.TileHeaderSize))
             {
@@ -303,7 +311,7 @@ namespace LocalRemoteDesktop
                 }
 
                 isFullFrame = tile.x == 0 && tile.y == 0 && tile.w == _remoteWidth && tile.h == _remoteHeight;
-                pending = new TileFrame(tile.x, tile.y, tile.jpeg);
+                pending = new TileFrame(_screenVersion, tile.x, tile.y, tile.w, tile.h, tile.jpeg);
             }
             else
             {
@@ -338,6 +346,9 @@ namespace LocalRemoteDesktop
 
         private void ReportFirstFrameError(string message)
         {
+            if (Interlocked.Exchange(ref _needsFullFrame, 1) == 0)
+                _client?.QueueCommand(new ProtocolFrame(FrameType.RequestFullFrame, Array.Empty<byte>()));
+
             // 连续坏帧只提示一次，仍继续接收，首张有效画面会自动隐藏提示。
             if (Interlocked.Exchange(ref _hasReportedFrameError, 1) != 0)
                 return;
@@ -369,7 +380,7 @@ namespace LocalRemoteDesktop
                 }
                 catch (Exception ex)
                 {
-                    if (!_isClosing)
+                    if (!_isClosing && pending.Version == Volatile.Read(ref _screenVersion))
                         ReportFirstFrameError($"画面处理失败：{ex.Message}");
                 }
             }
@@ -377,13 +388,19 @@ namespace LocalRemoteDesktop
 
         private sealed class TileFrame
         {
-            public TileFrame(int x, int y, byte[] jpeg)
+            public TileFrame(int version, int x, int y, int width, int height, byte[] jpeg)
             {
+                Version = version;
+                Width = width;
+                Height = height;
                 X = x;
                 Y = y;
                 Jpeg = jpeg;
             }
 
+            public int Version { get; }
+            public int Width { get; }
+            public int Height { get; }
             public int X { get; }
             public int Y { get; }
             public byte[] Jpeg { get; }
@@ -406,6 +423,8 @@ namespace LocalRemoteDesktop
 
                 width = bitmap.PixelWidth;
                 height = bitmap.PixelHeight;
+                if (tile.Width > 0 && (tile.Width != width || tile.Height != height))
+                    throw new InvalidDataException("JPEG 尺寸与画面头不一致");
                 // 在解码线程上完成像素转换。跨线程只交付普通字节，避免 WPF 延迟解码占用 UI。
                 int length = checked(width * height * 4);
                 if (_decodedPixels == null || _decodedPixels.Length < length)
@@ -434,8 +453,37 @@ namespace LocalRemoteDesktop
             if (_isClosing)
                 return;
 
-            var canvas = EnsureCanvas(width, height, tile.X, tile.Y);
-            canvas.WritePixels(new Int32Rect(0, 0, width, height), _decodedPixels, width * 4, tile.X, tile.Y);
+            // 旧图可能在切换分辨率前就已开始解码，不能让它重建新画布。
+            if (tile.Version != _screenVersion)
+                return;
+
+            // 兼容未发送 ScreenInfo 的旧整屏 JPEG。
+            if (_remoteWidth == 0 && tile.X == 0 && tile.Y == 0)
+            {
+                _remoteWidth = width;
+                _remoteHeight = height;
+            }
+
+            bool isFullFrame = tile.X == 0 && tile.Y == 0 && width == _remoteWidth && height == _remoteHeight;
+            if (tile.X < 0 || tile.Y < 0 || tile.X + width > _remoteWidth || tile.Y + height > _remoteHeight)
+                throw new InvalidDataException("更新区域超出远程分辨率");
+
+            if (_canvas == null && !isFullFrame)
+                throw new InvalidDataException("缺少完整底图");
+
+            if (_canvas == null)
+            {
+                _canvas = new System.Windows.Media.Imaging.WriteableBitmap(
+                    _remoteWidth, _remoteHeight, 96, 96, System.Windows.Media.PixelFormats.Bgr32, null);
+                RemoteImage.Source = _canvas;
+            }
+
+            _canvas.WritePixels(new Int32Rect(0, 0, width, height), _decodedPixels, width * 4, tile.X, tile.Y);
+            if (isFullFrame)
+            {
+                Interlocked.Exchange(ref _needsFullFrame, 0);
+                Interlocked.Exchange(ref _hasReportedFrameError, 0);
+            }
             Interlocked.Increment(ref _displayedFrameCount);
             Interlocked.Increment(ref _totalDisplayed);
             if (!_hasReceivedFrame)
@@ -445,44 +493,12 @@ namespace LocalRemoteDesktop
             }
         }
 
-        /// <summary>
-        /// 取得（必要时重建）与远程分辨率匹配的画布。
-        /// 分辨率变化或收到超出画布的区域时整块重建，避免越界写入。
-        /// </summary>
-        private System.Windows.Media.Imaging.WriteableBitmap EnsureCanvas(
-            int bitmapWidth,
-            int bitmapHeight,
-            int x,
-            int y)
-        {
-            var needWidth = Math.Max(_remoteWidth, x + bitmapWidth);
-            var needHeight = Math.Max(_remoteHeight, y + bitmapHeight);
-
-            if (_canvas != null &&
-                _canvas.PixelWidth == needWidth &&
-                _canvas.PixelHeight == needHeight)
-            {
-                return _canvas;
-            }
-
-            if (needWidth <= 0 || needHeight <= 0)
-                return null;
-
-            var canvas = new System.Windows.Media.Imaging.WriteableBitmap(
-                needWidth, needHeight, 96, 96,
-                System.Windows.Media.PixelFormats.Bgr32, null);
-            RemoteImage.Source = canvas;
-            _canvas = canvas;
-            _remoteWidth = needWidth;
-            _remoteHeight = needHeight;
-
-            // 新画布是空白的，下一块区域到达时再逐块填满。
-            return canvas;
-        }
-
         private void OnDisconnected()
         {
             _isConnected = false;
+            Interlocked.Increment(ref _screenVersion);
+            lock (_pendingFrameLock)
+                _pendingFrame = null;
             FrameDiagnostics.RecordEvent($"控制端断开，收图 {Interlocked.Read(ref _receivedImageCount)}，" +
                 $"已显示 {Interlocked.Read(ref _totalDisplayed)}");
             SetFileReply(FileReplyKind.Failed, "连接已断开");
@@ -532,8 +548,21 @@ namespace LocalRemoteDesktop
             int h = BitConverter.ToUInt16(frame.Payload, 2);
             if (w <= 0 || h <= 0) return;
 
-            _remoteWidth = w;
-            _remoteHeight = h;
+            if (_isClosing || (w == _remoteWidth && h == _remoteHeight))
+                return;
+
+            lock (_pendingFrameLock)
+                _pendingFrame = null;
+
+            // 在界面线程串行切换尺寸和画布。返回后接收线程才能给新帧编号。
+            Dispatcher.Invoke(() =>
+            {
+                Interlocked.Increment(ref _screenVersion);
+                _remoteWidth = w;
+                _remoteHeight = h;
+                _canvas = null;
+                RemoteImage.Source = null;
+            });
             FrameDiagnostics.RecordEvent($"控制端收到分辨率 {w}x{h}");
         }
 
@@ -635,11 +664,14 @@ namespace LocalRemoteDesktop
                     {
                         _lastClipboardText = text;
                         var payload = System.Text.Encoding.UTF8.GetBytes(text);
-                        _client?.Send(new ProtocolFrame(FrameType.ClipboardText, payload));
+                        _client?.QueueCommand(new ProtocolFrame(FrameType.ClipboardText, payload));
                     }
                 }
             }
-            catch { }
+            catch (Exception ex)
+            {
+                System.Diagnostics.Debug.WriteLine($"读取剪贴板失败：{ex.Message}");
+            }
         }
 
         private void ReceiveClipboard(ProtocolFrame frame)
@@ -665,7 +697,10 @@ namespace LocalRemoteDesktop
                         _lastClipboardText = text;
                 }));
             }
-            catch { }
+            catch (Exception ex)
+            {
+                System.Diagnostics.Debug.WriteLine($"同步剪贴板失败：{ex.Message}");
+            }
         }
 
         private void StopClipboardSync()
@@ -1066,7 +1101,7 @@ namespace LocalRemoteDesktop
             relY = Math.Max(0, Math.Min(1, relY));
 
             var frame = ProtocolFrame.CreateMouseMove((float)relX, (float)relY);
-            _client?.Send(frame);
+            _client?.QueueCommand(frame);
         }
 
         protected override void OnMouseDown(MouseButtonEventArgs e)
@@ -1086,7 +1121,7 @@ namespace LocalRemoteDesktop
                 case MouseButton.Right: type = FrameType.MouseRightDown; break;
                 default: return;
             }
-            _client?.Send(new ProtocolFrame(type, Array.Empty<byte>()));
+            _client?.QueueCommand(new ProtocolFrame(type, Array.Empty<byte>()));
         }
 
         protected override void OnMouseUp(MouseButtonEventArgs e)
@@ -1102,7 +1137,7 @@ namespace LocalRemoteDesktop
                 case MouseButton.Right: type = FrameType.MouseRightUp; break;
                 default: return;
             }
-            _client?.Send(new ProtocolFrame(type, Array.Empty<byte>()));
+            _client?.QueueCommand(new ProtocolFrame(type, Array.Empty<byte>()));
         }
 
         protected override void OnMouseWheel(MouseWheelEventArgs e)
@@ -1110,7 +1145,7 @@ namespace LocalRemoteDesktop
             base.OnMouseWheel(e);
             if (!CanControlInput()) return;
 
-            _client?.Send(ProtocolFrame.CreateMouseWheel(e.Delta));
+            _client?.QueueCommand(ProtocolFrame.CreateMouseWheel(e.Delta));
         }
 
         #endregion
@@ -1153,7 +1188,7 @@ namespace LocalRemoteDesktop
             }
 
             var vk = KeyInterop.VirtualKeyFromKey(e.Key);
-            _client?.Send(ProtocolFrame.CreateKeyEvent(FrameType.KeyDown, vk));
+            _client?.QueueCommand(ProtocolFrame.CreateKeyEvent(FrameType.KeyDown, vk));
         }
 
         private void OnKeyUp(object sender, KeyEventArgs e)
@@ -1163,7 +1198,7 @@ namespace LocalRemoteDesktop
             if (e.Key == Key.Escape || e.Key == Key.F11) return;
 
             var vk = KeyInterop.VirtualKeyFromKey(e.Key);
-            _client?.Send(ProtocolFrame.CreateKeyEvent(FrameType.KeyUp, vk));
+            _client?.QueueCommand(ProtocolFrame.CreateKeyEvent(FrameType.KeyUp, vk));
         }
 
         private void OnTextInput(object sender, TextCompositionEventArgs e) { }

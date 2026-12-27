@@ -12,6 +12,9 @@ namespace LocalRemoteDesktop.Models
         /// <summary>最大单帧负载 (10 MB)</summary>
         public const int MaxPayloadSize = 10 * 1024 * 1024;
 
+        // 控制端每 2 秒发送心跳。任一方向连续 15 秒读不到数据时退出会话。
+        internal const int ReceiveTimeoutMilliseconds = 15000;
+
         // 区域坐标 X、Y 和宽高各占 2 字节。旧版整屏 JPEG 没有这段头。
         internal const int TileHeaderSize = 8;
 

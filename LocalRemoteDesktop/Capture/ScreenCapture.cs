@@ -44,7 +44,7 @@ namespace LocalRemoteDesktop.Capture
         /// <summary>分辨率是否在上次捕获后改变</summary>
         public bool SizeChanged { get; private set; }
 
-        /// <summary>读取并重置 SizeChanged 标记（ServerRunner 在发送 ScreenInfo 后调用）</summary>
+        /// <summary>重置尺寸变化标记</summary>
         public void ResetSizeChanged() => SizeChanged = false;
 
         /// <summary>
@@ -125,10 +125,18 @@ namespace LocalRemoteDesktop.Capture
 
         /// <summary>
         /// 捕获屏幕变化并返回变化的 Tile 列表。
-        /// 接口保持与旧版兼容，但内部使用 DXGI 全帧捕获 + 像素级变化检测。
+        /// 使用 DXGI 变化区域，无可用元数据时编码整屏。
         /// </summary>
         public List<TileInfo> CaptureChangedTiles()
         {
+            return CaptureChangedTiles(out _, out _);
+        }
+
+        // 返回本次实际采集的尺寸，避免切屏后取到另一个显示器的分辨率。
+        internal List<TileInfo> CaptureChangedTiles(out int width, out int height)
+        {
+            width = 0;
+            height = 0;
             var result = new List<TileInfo>();
             if (_disposed) return result;
 
@@ -139,7 +147,7 @@ namespace LocalRemoteDesktop.Capture
                 {
                     DateTime now = DateTime.UtcNow;
                     if (now < _nextDxgiRetryUtc)
-                        return FallbackCapture();
+                        return FallbackCapture(out width, out height);
 
                     _dxgiCapture?.Dispose();
                     _dxgiCapture = new DXGICapture();
@@ -150,24 +158,24 @@ namespace LocalRemoteDesktop.Capture
                         _dxgiCapture.Dispose();
                         _dxgiCapture = null;
                         _nextDxgiRetryUtc = now.Add(DxgiRetryDelay);
-                        return FallbackCapture();
+                        return FallbackCapture(out width, out height);
                     }
 
                     _nextDxgiRetryUtc = DateTime.MinValue;
                 }
 
                 // 2. 捕获帧。dirtyRect 是本帧的变化区域；空表示无法判断，按整屏处理。
-                if (!_dxgiCapture.TryAcquireNextFrame(
+                if (!_dxgiCapture.TryAcquireNextFrame(_firstFrame,
                     out byte[] pixels, out bool sizeChanged, out SharpDX.Mathematics.Interop.RawRectangle dirtyRect))
                 {
                     // 静止桌面重连时 DXGI 可能只返回超时，用一次实时截图补齐底图。
-                    return _firstFrame ? FallbackCapture() : result;
+                    return _firstFrame ? FallbackCapture(out width, out height) : result;
                 }
 
                 try
                 {
-                    int width = _dxgiCapture.Width;
-                    int height = _dxgiCapture.Height;
+                    width = _dxgiCapture.Width;
+                    height = _dxgiCapture.Height;
 
                     if (width <= 0 || height <= 0)
                         return result;
@@ -287,28 +295,31 @@ namespace LocalRemoteDesktop.Capture
         }
 
         /// <summary>GDI 回退捕获（当 DXGI 不可用时）</summary>
-        private List<TileInfo> FallbackCapture()
+        private List<TileInfo> FallbackCapture(out int width, out int height)
         {
+            width = 0;
+            height = 0;
             var result = new List<TileInfo>();
             try
             {
                 var screens = System.Windows.Forms.Screen.AllScreens;
                 int idx = Math.Max(0, Math.Min(_monitorIndex, screens.Length - 1));
                 var bounds = screens[idx].Bounds;
-                int w = bounds.Width, h = bounds.Height;
+                width = bounds.Width;
+                height = bounds.Height;
 
-                using (var bmp = new Bitmap(w, h, PixelFormat.Format32bppArgb))
+                using (var bmp = new Bitmap(width, height, PixelFormat.Format32bppArgb))
                 using (var g = Graphics.FromImage(bmp))
                 {
                     g.CopyFromScreen(bounds.X, bounds.Y, 0, 0, bounds.Size,
                         CopyPixelOperation.SourceCopy);
 
                     byte[] jpeg = JpegEncode(bmp);
-                    result.Add(new TileInfo { X = 0, Y = 0, Width = w, Height = h, JpegData = jpeg });
+                    result.Add(new TileInfo { X = 0, Y = 0, Width = width, Height = height, JpegData = jpeg });
                     if (_firstFrame || _hasReportedGdiError)
                     {
                         SizeChanged = true;
-                        Utils.FrameDiagnostics.RecordEvent($"被控端 GDI 截图 {w}x{h}，JPEG {jpeg.Length} 字节");
+                        Utils.FrameDiagnostics.RecordEvent($"被控端 GDI 截图 {width}x{height}，JPEG {jpeg.Length} 字节");
                     }
                     _firstFrame = false;
                     _hasReportedGdiError = false;

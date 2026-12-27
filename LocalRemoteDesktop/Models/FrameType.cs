@@ -68,5 +68,8 @@ namespace LocalRemoteDesktop.Models
 
         /// <summary>会话能力 (Server → Client) payload: [1byte 能力位]</summary>
         SessionInfo = 0x23,
+
+        /// <summary>请求下一次发送完整底图，旧版接收端会忽略此空帧。</summary>
+        RequestFullFrame = 0x24,
     }
 }

@@ -1,4 +1,5 @@
 using System;
+using System.Collections.Generic;
 using System.Net;
 using System.Net.Sockets;
 using System.Threading;
@@ -17,7 +18,10 @@ namespace LocalRemoteDesktop.Network
 
         private TcpClient _client;
         private NetworkStream _stream;
-        private Thread _receiveThread;
+        // 只排队界面命令。文件线程仍逐块同步写入，避免整份文件进入内存。
+        private const int MaxQueuedCommands = 256;
+        private readonly LinkedList<ProtocolFrame> _commands = new LinkedList<ProtocolFrame>();
+        private bool _isSendingCommands;
         private SessionPermissions _permissions = SessionPermissions.None;
         private bool _running;
         private bool _disposed;
@@ -75,7 +79,7 @@ namespace LocalRemoteDesktop.Network
 
                     client = new TcpClient
                     {
-                        ReceiveTimeout = 0, // 长连接，不设读超时
+                        ReceiveTimeout = ProtocolFrame.ReceiveTimeoutMilliseconds,
                         SendTimeout = 5000,
                         NoDelay = true
                     };
@@ -96,7 +100,8 @@ namespace LocalRemoteDesktop.Network
 
                         _client = client;
                         _stream = stream;
-                        _receiveThread = receiveThread;
+                        _commands.Clear();
+                        _isSendingCommands = false;
                         _permissions = SessionPermissions.None;
                         _running = true;
                         Interlocked.Exchange(ref _disconnectSignaled, 0);
@@ -138,10 +143,11 @@ namespace LocalRemoteDesktop.Network
                 {
                     var frame = ProtocolFrame.ReadFrom(stream);
 
-                    // 能力帧由本类消费：它决定了上层能不能注入输入。
-                    if (frame.Type == FrameType.SessionInfo)
+                    lock (_stateLock)
                     {
-                        lock (_stateLock)
+                        if (!_running || _client != client)
+                            return;
+                        if (frame.Type == FrameType.SessionInfo)
                             _permissions = ProtocolFrame.ParseSessionInfo(frame.Payload);
                     }
 
@@ -150,6 +156,8 @@ namespace LocalRemoteDesktop.Network
             }
             catch (Exception ex)
             {
+                if (ex.InnerException is SocketException socket && socket.SocketErrorCode == SocketError.TimedOut)
+                    Utils.FrameDiagnostics.RecordEvent("控制端等待读取数据超时，断开连接");
                 System.Diagnostics.Debug.WriteLine(
                     $"[RemoteClient] Receive failed: {ex.Message}");
             }
@@ -159,20 +167,80 @@ namespace LocalRemoteDesktop.Network
             }
         }
 
-        /// <summary>发送一帧数据（线程安全）。</summary>
+        /// <summary>界面只入队。仅合并相邻的鼠标移动，保留按下、释放和滚轮的先后顺序。</summary>
+        internal void QueueCommand(ProtocolFrame frame)
+        {
+            TcpClient client;
+            lock (_stateLock)
+            {
+                if (!_running)
+                    return;
+
+                client = _client;
+                if (frame.Type == FrameType.MouseMove && _commands.Last?.Value.Type == FrameType.MouseMove)
+                {
+                    _commands.Last.Value = frame;
+                    return;
+                }
+
+                if (_commands.Count < MaxQueuedCommands)
+                {
+                    _commands.AddLast(frame);
+                    if (!_isSendingCommands)
+                    {
+                        _isSendingCommands = true;
+                        ThreadPool.QueueUserWorkItem(_ => SendCommands(client));
+                    }
+                    return;
+                }
+            }
+
+            // 堵塞时不能只丢弃 KeyUp 等命令。结束会话，让被控端统一释放键鼠。
+            Utils.FrameDiagnostics.RecordEvent("控制端发送队列已满，断开连接");
+            DisconnectConnection(client, true);
+        }
+
+        private void SendCommands(TcpClient client)
+        {
+            while (true)
+            {
+                ProtocolFrame frame;
+                lock (_stateLock)
+                {
+                    if (!_running || _client != client)
+                        return;
+                    if (_commands.Count == 0)
+                    {
+                        _isSendingCommands = false;
+                        return;
+                    }
+                    frame = _commands.First.Value;
+                    _commands.RemoveFirst();
+                }
+
+                SendToClient(client, frame);
+            }
+        }
+
+        /// <summary>同步发送一帧，供后台文件传输线程使用。</summary>
         public void Send(ProtocolFrame frame)
         {
             TcpClient client;
-            NetworkStream stream;
+            lock (_stateLock)
+                client = _client;
+            SendToClient(client, frame);
+        }
 
+        private void SendToClient(TcpClient client, ProtocolFrame frame)
+        {
+            NetworkStream stream;
             lock (_sendLock)
             {
                 lock (_stateLock)
                 {
-                    if (!_running || _client == null)
+                    if (!_running || _client != client)
                         return;
 
-                    client = _client;
                     stream = _stream;
                 }
 
@@ -208,7 +276,7 @@ namespace LocalRemoteDesktop.Network
                 stream = _stream;
                 _client = null;
                 _stream = null;
-                _receiveThread = null;
+                _commands.Clear();
             }
 
             stream?.Close();
@@ -238,7 +306,7 @@ namespace LocalRemoteDesktop.Network
                     stream = _stream;
                     _client = null;
                     _stream = null;
-                    _receiveThread = null;
+                    _commands.Clear();
                 }
             }
 

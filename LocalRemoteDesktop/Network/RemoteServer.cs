@@ -16,6 +16,7 @@ namespace LocalRemoteDesktop.Network
     {
         private sealed class Connection : IDisposable
         {
+            internal long SessionId;
             internal readonly TcpClient Client;
             internal readonly NetworkStream Stream;
 
@@ -55,6 +56,18 @@ namespace LocalRemoteDesktop.Network
         private TcpListener _listener;
         private TcpClient _pendingClient;
         private Connection _connection;
+        private long _nextSessionId;
+        internal event Action SessionEnded;
+
+        // 0 表示尚未就绪。画面在采集前记下编号，发送时再核对。
+        internal long CurrentSessionId
+        {
+            get
+            {
+                lock (_stateLock)
+                    return _connection?.SessionId ?? 0;
+            }
+        }
         private Thread _acceptThread;
         private bool _running;
         private bool _disposed;
@@ -70,7 +83,7 @@ namespace LocalRemoteDesktop.Network
             get
             {
                 lock (_stateLock)
-                    return _running && _connection != null;
+                    return _running && _connection != null && _connection.SessionId != 0;
             }
         }
 
@@ -163,7 +176,7 @@ namespace LocalRemoteDesktop.Network
                     if (!RegisterPendingClient(pendingClient))
                         break;
 
-                    pendingClient.ReceiveTimeout = 0; // 长连接，不设读超时
+                    pendingClient.ReceiveTimeout = ProtocolFrame.ReceiveTimeoutMilliseconds;
                     pendingClient.SendTimeout = 5000;
                     pendingClient.NoDelay = true;
                     pendingStream = pendingClient.GetStream();
@@ -179,23 +192,28 @@ namespace LocalRemoteDesktop.Network
                     pendingStream = null;
                     pendingClient = null;
 
-                    // 必须在接收线程启动之前触发：业务帧不能早于会话状态就绪到达。
-                    RaiseSessionStarted(SessionPermissions.All);
-
-                    // 能力帧必须在接收线程之前写入：控制端收到它才允许注入键鼠。
-                    if (!SendSessionInfo(connection))
-                    {
-                        RemoveConnection(connection);
-                        continue;
-                    }
-
-                    var receiveThread = new Thread(() => ReceiveLoop(connection))
-                    {
-                        IsBackground = true,
-                        Name = "ServerReceive"
-                    };
                     try
                     {
+                        // 先保留连接位置，初始化完成前其他线程拿不到有效的会话编号。
+                        SessionStarted?.Invoke(SessionPermissions.All);
+                        lock (_sendLock)
+                        {
+                            var info = ProtocolFrame.CreateSessionInfo(SessionPermissions.All);
+                            var bytes = info.Serialize();
+                            connection.Stream.Write(bytes, 0, bytes.Length);
+                            lock (_stateLock)
+                            {
+                                if (!_running)
+                                    return;
+                                connection.SessionId = ++_nextSessionId;
+                            }
+                        }
+
+                        var receiveThread = new Thread(() => ReceiveLoop(connection))
+                        {
+                            IsBackground = true,
+                            Name = "ServerReceive"
+                        };
                         receiveThread.Start();
                     }
                     catch
@@ -231,40 +249,6 @@ namespace LocalRemoteDesktop.Network
             }
         }
 
-        private void RaiseSessionStarted(SessionPermissions permissions)
-        {
-            var handler = SessionStarted;
-            if (handler == null)
-                return;
-
-            try
-            {
-                handler(permissions);
-            }
-            catch (Exception ex)
-            {
-                System.Diagnostics.Debug.WriteLine(
-                    $"[RemoteServer] SessionStarted handler failed: {ex.Message}");
-            }
-        }
-
-        private static bool SendSessionInfo(Connection connection)
-        {
-            try
-            {
-                var data = ProtocolFrame.CreateSessionInfo(SessionPermissions.All).Serialize();
-                connection.Stream.Write(data, 0, data.Length);
-                connection.Stream.Flush();
-                return true;
-            }
-            catch (Exception ex)
-            {
-                System.Diagnostics.Debug.WriteLine(
-                    $"[RemoteServer] Send SessionInfo failed: {ex.Message}");
-                return false;
-            }
-        }
-
         private void ReceiveLoop(Connection connection)
         {
             try
@@ -272,13 +256,16 @@ namespace LocalRemoteDesktop.Network
                 while (IsCurrentConnection(connection))
                 {
                     var frame = ProtocolFrame.ReadFrom(connection.Stream);
-                    FrameReceived?.Invoke(frame);
+                    if (IsCurrentConnection(connection))
+                        FrameReceived?.Invoke(frame);
                 }
             }
             catch (Exception ex)
             {
                 if (IsRunning())
                 {
+                    if (ex.InnerException is SocketException socket && socket.SocketErrorCode == SocketError.TimedOut)
+                        Utils.FrameDiagnostics.RecordEvent("被控端等待读取数据超时，断开连接");
                     System.Diagnostics.Debug.WriteLine(
                         $"[RemoteServer] Receive failed: {ex.Message}");
                 }
@@ -292,38 +279,18 @@ namespace LocalRemoteDesktop.Network
         /// <summary>发送一帧数据（线程安全）。</summary>
         public void Send(ProtocolFrame frame)
         {
-            lock (_sendLock)
-            {
-                Connection connection;
-                lock (_stateLock)
-                {
-                    if (!_running || _connection == null)
-                        return;
-                    connection = _connection;
-                }
-
-                try
-                {
-                    var data = frame.Serialize();
-                    connection.Stream.Write(data, 0, data.Length);
-                    connection.Stream.Flush();
-                }
-                catch (Exception ex)
-                {
-                    System.Diagnostics.Debug.WriteLine(
-                        $"[RemoteServer] Send failed: {ex.Message}");
-                    RemoveConnection(connection);
-                }
-            }
+            SendForSession(CurrentSessionId, frame);
         }
 
-        /// <summary>
-        /// 尝试发送一帧，网络写入可能阻塞时返回 false 而不阻塞调用方。
-        /// 画面帧走这里：编码完成后不能被慢网络拖住，否则帧率会被带宽卡死。
-        /// </summary>
+        /// <summary>发送通道忙时立即返回 false，取得通道后仍受网络写超时限制。</summary>
         public bool TrySend(ProtocolFrame frame)
         {
-            if (!Monitor.TryEnter(_sendLock))
+            return SendForSession(CurrentSessionId, frame, false);
+        }
+
+        internal bool SendForSession(long sessionId, ProtocolFrame frame, bool waitForLock = true)
+        {
+            if (sessionId == 0 || !Monitor.TryEnter(_sendLock, waitForLock ? Timeout.Infinite : 0))
                 return false;
 
             try
@@ -331,23 +298,22 @@ namespace LocalRemoteDesktop.Network
                 Connection connection;
                 lock (_stateLock)
                 {
-                    if (!_running || _connection == null)
-                        return false;
                     connection = _connection;
+                    if (!_running || connection == null || connection.SessionId != sessionId)
+                        return false;
                 }
 
                 try
                 {
                     var data = frame.Serialize();
                     connection.Stream.Write(data, 0, data.Length);
-                    connection.Stream.Flush();
                     return true;
                 }
                 catch (Exception ex)
                 {
-                    System.Diagnostics.Debug.WriteLine(
-                        $"[RemoteServer] Send failed: {ex.Message}");
-                    RemoveConnection(connection);
+                    System.Diagnostics.Debug.WriteLine($"[RemoteServer] Send failed: {ex.Message}");
+                    // 关闭流唤醒接收线程，由它在本次业务处理结束后统一清理。
+                    connection.Dispose();
                     return false;
                 }
             }
@@ -445,11 +411,25 @@ namespace LocalRemoteDesktop.Network
         {
             lock (_stateLock)
             {
-                if (ReferenceEquals(_connection, connection))
-                    _connection = null;
+                if (!ReferenceEquals(_connection, connection))
+                    return;
+                connection.SessionId = 0;
             }
 
             connection.Dispose();
+            try
+            {
+                // 清理完按键和临时文件后才允许下一次连接占用位置。
+                SessionEnded?.Invoke();
+            }
+            finally
+            {
+                lock (_stateLock)
+                {
+                    if (ReferenceEquals(_connection, connection))
+                        _connection = null;
+                }
+            }
         }
     }
 }
