@@ -26,7 +26,6 @@ namespace LocalRemoteDesktop
         private Thread _captureThread;
         private ClipboardWorker _clipboard;
         private readonly FrameBuffers _buffers = new FrameBuffers();
-        private int _transferId;
         private volatile bool _running;
         private readonly object _disposeLock = new object();
         private bool _disposed;
@@ -325,20 +324,6 @@ namespace LocalRemoteDesktop
             try
             {
                 frame = frame.OpenFileMessage(out int id);
-                if (frame.Type == FrameType.FileRequest)
-                {
-                    if (_receivingFileStream != null && id != _transferId)
-                    {
-                        var busy = System.Text.Encoding.UTF8.GetBytes("已有文件传输中");
-                        _server.Send(ProtocolFrame.ForFile(FrameType.FileReject, id, busy));
-                        return;
-                    }
-                    _transferId = id;
-                }
-                else if ((frame.Type == FrameType.FileData || frame.Type == FrameType.FileEnd) && id != _transferId)
-                {
-                    return;
-                }
 
                 switch (frame.Type)
                 {
@@ -409,20 +394,9 @@ namespace LocalRemoteDesktop
 
                     // ---- 文件传输 ----
                     case FrameType.FileRequest:
-                        if (!HasPermission(SessionPermissions.ReceiveFiles))
-                        {
-                            RejectFileRequest("被控端未授权接收文件");
-                            break;
-                        }
-                        HandleFileRequest(frame);
-                        break;
-
                     case FrameType.FileData:
-                        HandleFileData(frame);
-                        break;
-
                     case FrameType.FileEnd:
-                        HandleFileEnd();
+                        QueueFileFrame(frame, id);
                         break;
                 }
             }
@@ -515,183 +489,251 @@ namespace LocalRemoteDesktop
                 Monitor.PulseAll(_frameQueueLock);
             }
             EndSessionState("连接已断开");
-            AbortActiveFileTransfer(false, null);
+            CancelIncomingFile();
         }
 
         #region 文件接收
 
+        // 16 MiB/s 的发送限速下约能缓冲半秒。另限帧数，避免大量小块耗尽内存。
+        private const int MaxPendingFileBytes = 8 * 1024 * 1024;
+        private const int MaxPendingFileFrames = 256;
         private readonly object _fileReceiveLock = new object();
-        private string _receivingRelativePath;
-        private string _receivingDestinationPath;
-        private string _receivingTempPath;
-        private FileStream _receivingFileStream;
-        private long _receivingFileExpectedSize;
-        private long _receivingFileBytesWritten;
-        private int _receivingNextSequence;
-        private bool _fileTerminalResultSent;
+        private Thread _fileWriter;
+        private bool _stopFileWriter;
+        private IncomingFile _incomingFile;
 
-        private void HandleFileRequest(ProtocolFrame frame)
+        private sealed class IncomingFile
         {
-            lock (_fileReceiveLock)
-            {
-                if (_receivingFileStream != null)
-                {
-                    RejectFileRequest("服务端正在接收另一个文件");
-                    return;
-                }
-
-                _fileTerminalResultSent = false;
-                if (frame.Payload.Length < 10)
-                {
-                    RejectFileRequest("文件请求格式无效");
-                    return;
-                }
-
-                var expectedSize = BitConverter.ToInt64(frame.Payload, 0);
-                if (expectedSize < 0 || frame.Payload[8] > 1)
-                {
-                    RejectFileRequest("文件大小或类型无效");
-                    return;
-                }
-
-                string rawPath;
-                try
-                {
-                    rawPath = new System.Text.UTF8Encoding(false, true).GetString(
-                        frame.Payload, 9, frame.Payload.Length - 9);
-                }
-                catch (System.Text.DecoderFallbackException)
-                {
-                    RejectFileRequest("文件路径编码无效");
-                    return;
-                }
-
-                string relativePath;
-                string destinationPath;
-                string error;
-                if (!TryResolveDesktopPath(rawPath, out relativePath, out destinationPath, out error))
-                {
-                    RejectFileRequest(error);
-                    return;
-                }
-
-                try
-                {
-                    var destinationDirectory = Path.GetDirectoryName(destinationPath);
-                    Directory.CreateDirectory(destinationDirectory);
-
-                    var tempPath = Path.Combine(destinationDirectory,
-                        ".lrd-" + Guid.NewGuid().ToString("N") + ".tmp");
-                    var stream = new FileStream(tempPath, FileMode.CreateNew, FileAccess.Write,
-                        FileShare.None, 256 * 1024, FileOptions.SequentialScan);
-
-                    _receivingRelativePath = relativePath;
-                    _receivingDestinationPath = destinationPath;
-                    _receivingTempPath = tempPath;
-                    _receivingFileStream = stream;
-                    _receivingFileExpectedSize = expectedSize;
-                    _receivingFileBytesWritten = 0;
-                    _receivingNextSequence = 0;
-
-                    _server?.Send(ProtocolFrame.ForFile(FrameType.FileAccept, _transferId, Array.Empty<byte>()));
-                    System.Diagnostics.Debug.WriteLine(
-                        $"[Server] Receiving file: {_receivingRelativePath}");
-                }
-                catch (Exception ex)
-                {
-                    CleanupReceivingFileUnsafe();
-                    System.Diagnostics.Debug.WriteLine($"[Server] File reject: {ex.Message}");
-                    RejectFileRequest("无法创建接收文件");
-                }
-            }
+            public long Session;
+            public int Id;
+            public ProtocolFrame Request;
+            public readonly Queue<ProtocolFrame> Pending = new Queue<ProtocolFrame>();
+            public int PendingBytes;
+            public bool EndQueued;
+            public bool Overflow;
         }
 
-        private void HandleFileData(ProtocolFrame frame)
+        private void QueueFileFrame(ProtocolFrame frame, int id)
         {
-            lock (_fileReceiveLock)
+            long session = _server.CurrentSessionId;
+            if (session == 0)
+                return;
+
+            if (frame.Type == FrameType.FileRequest)
             {
-                if (_receivingFileStream == null)
-                    return;
-                if (frame.Payload.Length < 4)
+                bool allowed = HasPermission(SessionPermissions.ReceiveFiles);
+                lock (_fileReceiveLock)
                 {
-                    FailActiveFileTransfer("文件数据块格式无效");
-                    return;
-                }
-
-                var sequence = BitConverter.ToInt32(frame.Payload, 0);
-                if (sequence != _receivingNextSequence)
-                {
-                    FailActiveFileTransfer(
-                        $"文件数据块序号错误，应为 {_receivingNextSequence}，实际为 {sequence}");
-                    return;
-                }
-
-                var dataLength = frame.Payload.Length - 4;
-                if (_receivingFileBytesWritten > _receivingFileExpectedSize - dataLength)
-                {
-                    FailActiveFileTransfer("接收数据超过声明的文件大小");
-                    return;
-                }
-
-                try
-                {
-                    _receivingFileStream.Write(frame.Payload, 4, dataLength);
-                    _receivingFileBytesWritten += dataLength;
-                    _receivingNextSequence++;
-                }
-                catch (Exception ex)
-                {
-                    System.Diagnostics.Debug.WriteLine($"[Server] File write error: {ex.Message}");
-                    FailActiveFileTransfer("写入接收文件失败");
-                }
-            }
-        }
-
-        private void HandleFileEnd()
-        {
-            lock (_fileReceiveLock)
-            {
-                if (_receivingFileStream == null)
-                {
-                    if (!_fileTerminalResultSent)
+                    if (!_running)
+                        return;
+                    if (allowed && _incomingFile == null)
                     {
-                        _fileTerminalResultSent = true;
-                        SendTransferResult(false, "没有正在接收的文件");
+                        _stopFileWriter = false;
+                        _incomingFile = new IncomingFile { Session = session, Id = id, Request = frame };
+                        if (_fileWriter == null)
+                        {
+                            var writer = new Thread(FileWriterLoop) { IsBackground = true, Name = "FileReceiver" };
+                            writer.Start();
+                            _fileWriter = writer;
+                        }
+                        Monitor.Pulse(_fileReceiveLock);
+                        return;
                     }
-                    return;
                 }
+                RejectFileRequest(session, id, allowed ? "已有文件传输中" : "被控端未授权接收文件");
+                return;
+            }
 
-                if (_receivingFileBytesWritten != _receivingFileExpectedSize)
+            lock (_fileReceiveLock)
+            {
+                var file = _incomingFile;
+                if (file == null || file.Session != session || file.Id != id || file.EndQueued || file.Overflow)
+                    return;
+
+                if (file.Pending.Count >= MaxPendingFileFrames ||
+                    frame.Payload.Length > MaxPendingFileBytes - file.PendingBytes)
                 {
-                    var message =
-                        $"文件大小不一致，应为 {_receivingFileExpectedSize} 字节，实际为 {_receivingFileBytesWritten} 字节";
-                    System.Diagnostics.Debug.WriteLine($"[Server] {message}");
-                    FailActiveFileTransfer(message);
-                    return;
+                    file.Overflow = true;
+                    file.Pending.Clear();
+                    file.PendingBytes = 0;
+                }
+                else
+                {
+                    file.Pending.Enqueue(frame);
+                    file.PendingBytes += frame.Payload.Length;
+                    file.EndQueued = frame.Type == FrameType.FileEnd;
+                }
+                Monitor.Pulse(_fileReceiveLock);
+            }
+        }
+
+        private void CancelIncomingFile()
+        {
+            lock (_fileReceiveLock)
+            {
+                // 仅撤销本次任务。正在执行的磁盘调用由原线程返回后清理，不能阻塞断线回调。
+                _incomingFile?.Pending.Clear();
+                _incomingFile = null;
+                _stopFileWriter = true;
+                Monitor.Pulse(_fileReceiveLock);
+            }
+        }
+
+        private void FileWriterLoop()
+        {
+            while (_running)
+            {
+                IncomingFile file;
+                lock (_fileReceiveLock)
+                {
+                    while (_running && !_stopFileWriter && _incomingFile == null)
+                        Monitor.Wait(_fileReceiveLock);
+                    if (!_running)
+                        return;
+                    if (_stopFileWriter)
+                    {
+                        // 断线后不保留空闲线程。若新会话已有请求，沿用同一个写入线程。
+                        _fileWriter = null;
+                        return;
+                    }
+                    file = _incomingFile;
                 }
 
+                bool accepted = false;
+                bool succeeded = false;
+                string message;
                 try
                 {
-                    _receivingFileStream.Flush(true);
-                    _receivingFileStream.Dispose();
-                    _receivingFileStream = null;
-
-                    var finalPath = MoveTempFileAtomically(
-                        _receivingTempPath, _receivingDestinationPath);
-                    var savedName = Path.GetFileName(finalPath);
-                    var savedBytes = _receivingFileBytesWritten;
-
-                    ClearReceivingStateUnsafe();
-                    _fileTerminalResultSent = true;
-                    SendTransferResult(true, $"发送完成，已保存到桌面: {savedName}");
-                    System.Diagnostics.Debug.WriteLine(
-                        $"[Server] File saved: {savedName} ({savedBytes} bytes)");
+                    message = ReceiveFile(file, ref accepted);
+                    succeeded = true;
+                }
+                catch (InvalidDataException ex)
+                {
+                    message = ex.Message;
                 }
                 catch (Exception ex)
                 {
-                    System.Diagnostics.Debug.WriteLine($"[Server] File save error: {ex.Message}");
-                    FailActiveFileTransfer("保存接收文件失败");
+                    FrameDiagnostics.RecordEvent("接收文件失败：" + ex.Message);
+                    message = accepted ? "保存接收文件失败" : "无法创建接收文件";
                 }
+
+                lock (_fileReceiveLock)
+                {
+                    if (_incomingFile != file || !_running)
+                        continue;
+                    _incomingFile = null;
+                }
+                if (accepted)
+                    SendTransferResult(file, succeeded, message);
+                else
+                    RejectFileRequest(file.Session, file.Id, message);
+            }
+        }
+
+        private string ReceiveFile(IncomingFile file, ref bool accepted)
+        {
+            var payload = file.Request.Payload;
+            if (payload.Length < 10)
+                throw new InvalidDataException("文件请求格式无效");
+            long expectedSize = BitConverter.ToInt64(payload, 0);
+            if (expectedSize < 0 || payload[8] > 1)
+                throw new InvalidDataException("文件大小或类型无效");
+
+            string rawPath;
+            try
+            {
+                rawPath = new System.Text.UTF8Encoding(false, true).GetString(payload, 9, payload.Length - 9);
+            }
+            catch (System.Text.DecoderFallbackException ex)
+            {
+                throw new InvalidDataException("文件路径编码无效", ex);
+            }
+
+            if (!TryResolveDesktopPath(rawPath, out _, out string destination, out string error))
+                throw new InvalidDataException(error);
+
+            string directory = Path.GetDirectoryName(destination);
+            Directory.CreateDirectory(directory);
+            string tempPath = Path.Combine(directory, ".lrd-" + Guid.NewGuid().ToString("N") + ".tmp");
+            bool created = false;
+            try
+            {
+                using (var stream = new FileStream(tempPath, FileMode.CreateNew, FileAccess.Write,
+                    FileShare.None, 256 * 1024, FileOptions.SequentialScan))
+                {
+                    created = true;
+                    var reply = ProtocolFrame.ForFile(FrameType.FileAccept, file.Id, Array.Empty<byte>());
+                    accepted = _server.SendForSession(file.Session, reply);
+                    if (!accepted)
+                        throw new InvalidDataException("文件接收确认发送失败");
+                    WriteFileBlocks(file, stream, expectedSize);
+                    stream.Flush(true);
+                }
+
+                // 刷盘期间可能已断线或换了会话。只允许仍然有效的任务提交文件。
+                lock (_fileReceiveLock)
+                {
+                    if (!_running || _incomingFile != file)
+                        throw new InvalidDataException("文件接收已取消");
+                }
+                string finalPath = MoveTempFileAtomically(tempPath, destination);
+                created = false;
+                return "发送完成，已保存到桌面: " + Path.GetFileName(finalPath);
+            }
+            finally
+            {
+                if (created)
+                {
+                    try
+                    {
+                        File.Delete(tempPath);
+                    }
+                    catch (Exception ex)
+                    {
+                        FrameDiagnostics.RecordEvent("清理临时文件失败：" + ex.Message);
+                    }
+                }
+            }
+        }
+
+        private void WriteFileBlocks(IncomingFile file, Stream stream, long expectedSize)
+        {
+            int nextSequence = 0;
+            long written = 0;
+            while (true)
+            {
+                ProtocolFrame frame;
+                lock (_fileReceiveLock)
+                {
+                    while (_running && _incomingFile == file && !file.Overflow && file.Pending.Count == 0)
+                        Monitor.Wait(_fileReceiveLock);
+                    if (!_running || _incomingFile != file)
+                        throw new InvalidDataException("文件接收已取消");
+                    if (file.Overflow)
+                        throw new InvalidDataException("磁盘写入积压，已中止当前文件");
+                    frame = file.Pending.Dequeue();
+                    file.PendingBytes -= frame.Payload.Length;
+                }
+
+                if (frame.Type == FrameType.FileEnd)
+                {
+                    if (written != expectedSize)
+                        throw new InvalidDataException($"文件大小不一致，应为 {expectedSize} 字节，实际为 {written} 字节");
+                    return;
+                }
+
+                if (frame.Payload.Length < 4)
+                    throw new InvalidDataException("文件数据块格式无效");
+                int sequence = BitConverter.ToInt32(frame.Payload, 0);
+                if (sequence != nextSequence)
+                    throw new InvalidDataException($"文件数据块序号错误，应为 {nextSequence}，实际为 {sequence}");
+
+                int length = frame.Payload.Length - 4;
+                if (written > expectedSize - length)
+                    throw new InvalidDataException("接收数据超过声明的文件大小");
+                stream.Write(frame.Payload, 4, length);
+                written += length;
+                nextSequence++;
             }
         }
 
@@ -824,82 +866,19 @@ namespace LocalRemoteDesktop
             throw new IOException("无法为接收文件分配不重复的名称");
         }
 
-        private void RejectFileRequest(string message)
+        private void RejectFileRequest(long session, int id, string message)
         {
-            var payload = System.Text.Encoding.UTF8.GetBytes(message ?? "文件传输被拒绝");
-            _server?.Send(ProtocolFrame.ForFile(FrameType.FileReject, _transferId, payload));
+            var payload = System.Text.Encoding.UTF8.GetBytes(message);
+            _server.SendForSession(session, ProtocolFrame.ForFile(FrameType.FileReject, id, payload));
         }
 
-        private void FailActiveFileTransfer(string message)
+        private void SendTransferResult(IncomingFile file, bool succeeded, string message)
         {
-            CleanupReceivingFileUnsafe();
-            _fileTerminalResultSent = true;
-            SendTransferResult(false, message);
-        }
-
-        private void AbortActiveFileTransfer(bool sendResult, string message)
-        {
-            lock (_fileReceiveLock)
-            {
-                if (_receivingFileStream == null && string.IsNullOrEmpty(_receivingTempPath))
-                    return;
-
-                CleanupReceivingFileUnsafe();
-                if (sendResult)
-                {
-                    _fileTerminalResultSent = true;
-                    SendTransferResult(false, message ?? "文件传输已中止");
-                }
-            }
-        }
-
-        private void CleanupReceivingFileUnsafe()
-        {
-            try
-            {
-                _receivingFileStream?.Dispose();
-            }
-            catch (Exception ex)
-            {
-                FrameDiagnostics.RecordEvent("关闭临时文件失败：" + ex.Message);
-            }
-            _receivingFileStream = null;
-
-            if (!string.IsNullOrEmpty(_receivingTempPath))
-            {
-                try
-                {
-                    if (File.Exists(_receivingTempPath))
-                        File.Delete(_receivingTempPath);
-                }
-                catch (Exception ex)
-                {
-                    System.Diagnostics.Debug.WriteLine(
-                        $"[Server] Temporary file cleanup failed: {ex.Message}");
-                }
-            }
-
-            ClearReceivingStateUnsafe();
-        }
-
-        private void ClearReceivingStateUnsafe()
-        {
-            _receivingRelativePath = null;
-            _receivingDestinationPath = null;
-            _receivingTempPath = null;
-            _receivingFileStream = null;
-            _receivingFileExpectedSize = 0;
-            _receivingFileBytesWritten = 0;
-            _receivingNextSequence = 0;
-        }
-
-        private void SendTransferResult(bool succeeded, string message)
-        {
-            var messageBytes = System.Text.Encoding.UTF8.GetBytes(message ?? string.Empty);
+            var messageBytes = System.Text.Encoding.UTF8.GetBytes(message);
             var payload = new byte[1 + messageBytes.Length];
             payload[0] = succeeded ? (byte)1 : (byte)0;
             Buffer.BlockCopy(messageBytes, 0, payload, 1, messageBytes.Length);
-            _server?.Send(ProtocolFrame.ForFile(FrameType.FileTransferResult, _transferId, payload));
+            _server.SendForSession(file.Session, ProtocolFrame.ForFile(FrameType.FileTransferResult, file.Id, payload));
         }
 
         #endregion
@@ -918,7 +897,9 @@ namespace LocalRemoteDesktop
                 _clipboard?.Dispose();
                 StopFrameSender();
                 EndSessionState("被控端已停止");
-                AbortActiveFileTransfer(false, null);
+                CancelIncomingFile();
+                if (_fileWriter != null && !_fileWriter.Join(1500))
+                    FrameDiagnostics.RecordEvent("接收文件线程仍在退出，等待磁盘操作结束后清理临时文件");
 
                 var captureThread = _captureThread;
                 _captureThread = null;

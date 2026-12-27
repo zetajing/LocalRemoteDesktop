@@ -450,7 +450,7 @@ namespace LocalRemoteDesktop.Network
             connection.Dispose();
             try
             {
-                // 清理完按键和临时文件后才允许下一次连接占用位置。
+                // 释放按键并撤销旧文件任务后才允许新连接，临时文件由写入线程清理。
                 SessionEnded?.Invoke();
             }
             catch (Exception ex)

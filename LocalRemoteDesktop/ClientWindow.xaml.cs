@@ -46,6 +46,8 @@ namespace LocalRemoteDesktop
         private int _screenVersion;
         private int _incomingWidth, _incomingHeight;
         private int _needsFullFrame;
+        private bool _skipPatches;
+        private int _recoveryGeneration;
 
         public ClientWindow(string host, int port)
         {
@@ -69,7 +71,6 @@ namespace LocalRemoteDesktop
                 Interval = TimeSpan.FromMilliseconds(500)
             };
             _statsTimer.Tick += UpdateStats;
-            _statsTimer.Start();
 
             // 鼠标移入 StatsBar 区域时显示
             MouseMove += (s, e) =>
@@ -81,16 +82,6 @@ namespace LocalRemoteDesktop
 
             _latencyWatch.Start();
             _statsWindowStartTicks = _latencyWatch.ElapsedTicks;
-
-            _clipboard = new ClipboardWorker(GetClipboardSession,
-                (session, bytes) => _client?.QueueCommand(new ProtocolFrame(FrameType.ClipboardText, bytes)));
-
-            _fileTransferThread = new Thread(FileTransferLoop)
-            {
-                IsBackground = true,
-                Name = "FileTransferQueue"
-            };
-            _fileTransferThread.Start();
         }
 
         #region 全屏 / 窗口化切换
@@ -157,13 +148,15 @@ namespace LocalRemoteDesktop
                         return;
                     }
 
-                    _isConnected = _client.IsConnected;
-                    if (!_isConnected)
+                    if (!StartSessionWorkers())
                         return;
                     Dispatcher.Invoke(() =>
                     {
+                        if (_isClosing || !_isConnected)
+                            return;
+                        _statsTimer.Start();
                         // 接收线程可能已经显示了首帧或报告了解码错误。
-                        if (!_isConnected || _hasReceivedFrame || Volatile.Read(ref _hasReportedFrameError) != 0)
+                        if (_hasReceivedFrame || Volatile.Read(ref _hasReportedFrameError) != 0)
                             return;
 
                         StatusText.Text = "已连接 — 正在接收画面";
@@ -183,6 +176,8 @@ namespace LocalRemoteDesktop
             }
             catch (Exception ex)
             {
+                StopSessionWorkers();
+                _client?.Dispose();
                 System.Diagnostics.Debug.WriteLine($"[Client] Connect error: {ex.Message}");
                 if (!_isClosing)
                 {
@@ -317,16 +312,22 @@ namespace LocalRemoteDesktop
 
                 lock (_pendingFrameLock)
                 {
-                    // UI 长时间忙时不能堵住网络心跳。缺失增量后请求整屏恢复。
+                    // 仅首次积压给解码线程留出短暂缓冲。缺帧后直接跳过增量，避免每帧都阻塞心跳。
+                    if (!full && _skipPatches)
+                        return;
                     if (!full && _pendingFrame != null)
                         Monitor.Wait(_pendingFrameLock, 100);
-                    if (_isClosing)
+                    if (_isClosing || pending.Version != _screenVersion || (!full && _skipPatches))
                         return;
                     if (!full && _pendingFrame != null)
                     {
                         ReportFirstFrameError("解码积压，重新请求底图");
                         return;
                     }
+                    // 完整底图已排在后续增量前面，可恢复接收。显示成功后才停止心跳补图。
+                    if (full)
+                        _skipPatches = false;
+                    pending.RecoveryGeneration = _recoveryGeneration;
                     _pendingFrame?.Owner?.ReleaseImage();
                     _pendingFrame = pending;
                     queued = true;
@@ -351,7 +352,14 @@ namespace LocalRemoteDesktop
 
         private void ReportFirstFrameError(string message)
         {
-            if (Interlocked.Exchange(ref _needsFullFrame, 1) == 0)
+            bool request;
+            lock (_pendingFrameLock)
+            {
+                _skipPatches = true;
+                _recoveryGeneration++;
+                request = Interlocked.Exchange(ref _needsFullFrame, 1) == 0;
+            }
+            if (request)
                 _client?.QueueCommand(new ProtocolFrame(FrameType.RequestFullFrame, Array.Empty<byte>()));
 
             // 连续坏帧只提示一次，仍继续接收，首张有效画面会自动隐藏提示。
@@ -415,6 +423,7 @@ namespace LocalRemoteDesktop
             public int Y { get; }
             public byte[] Jpeg { get; }
             internal ProtocolFrame Owner;
+            internal int RecoveryGeneration;
             internal int Offset;
             internal int Count;
         }
@@ -495,8 +504,15 @@ namespace LocalRemoteDesktop
             _canvas.WritePixels(new Int32Rect(0, 0, width, height), _decodedPixels, width * 4, tile.X, tile.Y);
             if (isFullFrame)
             {
-                Interlocked.Exchange(ref _needsFullFrame, 0);
-                Interlocked.Exchange(ref _hasReportedFrameError, 0);
+                lock (_pendingFrameLock)
+                {
+                    // 积压前已在解码的旧底图不能清除本轮补图请求。
+                    if (tile.RecoveryGeneration == _recoveryGeneration)
+                    {
+                        Interlocked.Exchange(ref _needsFullFrame, 0);
+                        Interlocked.Exchange(ref _hasReportedFrameError, 0);
+                    }
+                }
             }
             Interlocked.Increment(ref _displayedFrameCount);
             Interlocked.Increment(ref _totalDisplayed);
@@ -511,7 +527,7 @@ namespace LocalRemoteDesktop
 
         private void OnDisconnected()
         {
-            _isConnected = false;
+            StopSessionWorkers();
             Interlocked.Exchange(ref _disconnectedAt, System.Diagnostics.Stopwatch.GetTimestamp());
             Interlocked.Increment(ref _screenVersion);
             lock (_pendingFrameLock)
@@ -522,12 +538,15 @@ namespace LocalRemoteDesktop
             }
             FrameDiagnostics.RecordEvent($"控制端断开，收图 {Interlocked.Read(ref _receivedImageCount)}，" +
                 $"已显示 {Interlocked.Read(ref _totalDisplayed)}");
-            SetFileReply(FileReplyKind.Failed, "连接已断开");
             if (_isClosing || Dispatcher.HasShutdownStarted)
                 return;
 
             Dispatcher.BeginInvoke(new Action(() =>
             {
+                if (_isClosing)
+                    return;
+                // 首帧之前即断开时也需要执行延迟释放。
+                _statsTimer.Start();
                 StatusText.Text = "连接已断开";
                 StatusText.Visibility = Visibility.Visible;
             }));
@@ -656,6 +675,7 @@ namespace LocalRemoteDesktop
                 RemoteImage.Source = null;
                 _canvas = null;
                 Interlocked.Exchange(ref _disconnectedAt, 0);
+                _statsTimer.Stop();
             }
 
             var elapsedTicks = _latencyWatch.ElapsedTicks - _statsWindowStartTicks;
@@ -681,7 +701,7 @@ namespace LocalRemoteDesktop
 
         #region 剪贴板同步
 
-        private readonly ClipboardWorker _clipboard;
+        private volatile ClipboardWorker _clipboard;
 
         private long GetClipboardSession()
         {
@@ -777,10 +797,15 @@ namespace LocalRemoteDesktop
                 RelativePath = relativePath
             };
 
-            if (_fileQueue.TryAdd(item))
-                SetFileStatus($"已排队: {relativePath}（队列 {_fileQueue.Count}）");
-            else
-                SetFileStatus("文件队列已满，未加入：" + relativePath);
+            lock (_fileLifetime)
+            {
+                if (_fileStopRequested || _fileWorkerExited)
+                    return;
+                if (_fileQueue.TryAdd(item))
+                    SetFileStatus($"已排队: {relativePath}（队列 {_fileQueue.Count}）");
+                else
+                    SetFileStatus("文件队列已满，未加入：" + relativePath);
+            }
         }
 
         private void FileTransferLoop()
@@ -803,7 +828,7 @@ namespace LocalRemoteDesktop
             }
             catch (OperationCanceledException) when (_fileTransferCancellation.IsCancellationRequested)
             {
-                // 正常关窗取消。
+                // 正常断线或关窗取消。
             }
             catch (Exception ex)
             {
@@ -1288,10 +1313,54 @@ namespace LocalRemoteDesktop
 
         #endregion
 
+        private bool StartSessionWorkers()
+        {
+            lock (_fileLifetime)
+            {
+                // Connect 返回前接收线程就可能报告断线。停止后的窗口不能重新拉起线程。
+                if (_fileStopRequested || _isClosing || !_client.IsConnected)
+                    return false;
+                if (_fileTransferThread != null)
+                    return true;
+
+                _clipboard = new ClipboardWorker(GetClipboardSession,
+                    (session, bytes) => _client?.QueueCommand(new ProtocolFrame(FrameType.ClipboardText, bytes)));
+                var thread = new Thread(FileTransferLoop) { IsBackground = true, Name = "FileTransferQueue" };
+                thread.Start();
+                _fileTransferThread = thread;
+                _isConnected = true;
+                return true;
+            }
+        }
+
+        private void StopSessionWorkers()
+        {
+            ClipboardWorker clipboard;
+            lock (_fileLifetime)
+            {
+                if (_fileStopRequested)
+                    return;
+                _fileStopRequested = true;
+                _isConnected = false;
+                clipboard = _clipboard;
+                _clipboard = null;
+                _fileTransferCancellation.Cancel();
+                _fileQueue.CompleteAdding();
+                // 仍在读文件时由文件线程退出后释放，避免取消与 Dispose 并发。
+                if (_fileTransferThread == null || _fileWorkerExited)
+                {
+                    _fileQueue.Dispose();
+                    _fileTransferCancellation.Dispose();
+                }
+            }
+            SetFileReply(FileReplyKind.Failed, _isClosing ? "窗口已关闭" : "连接已断开");
+            clipboard?.Dispose();
+        }
+
         private void OnClosed(object sender, EventArgs e)
         {
             _isClosing = true;
-            _isConnected = false;
+            StopSessionWorkers();
             lock (_pendingFrameLock)
             {
                 _pendingFrame?.Owner?.ReleaseImage();
@@ -1303,22 +1372,7 @@ namespace LocalRemoteDesktop
             if (_statsTimer != null)
                 _statsTimer.Tick -= UpdateStats;
             _hideStatsTimer?.Stop();
-            _clipboard.Dispose();
             _latencyWatch.Stop();
-
-            // 关闭与线程退出可能任意一个先完成，由最后完成的一方释放资源。
-            lock (_fileLifetime)
-            {
-                _fileStopRequested = true;
-                _fileTransferCancellation.Cancel();
-                _fileQueue.CompleteAdding();
-                if (_fileWorkerExited)
-                {
-                    _fileQueue.Dispose();
-                    _fileTransferCancellation.Dispose();
-                }
-            }
-            SetFileReply(FileReplyKind.Failed, "窗口已关闭");
 
             if (_client != null)
             {
@@ -1327,7 +1381,7 @@ namespace LocalRemoteDesktop
                 _client.Dispose();
             }
 
-            if (!_fileTransferThread.Join(500))
+            if (_fileTransferThread != null && !_fileTransferThread.Join(500))
                 FrameDiagnostics.RecordEvent("文件线程仍在退出，延后释放队列");
         }
     }

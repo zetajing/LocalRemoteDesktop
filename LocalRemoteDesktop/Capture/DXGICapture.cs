@@ -279,7 +279,7 @@ namespace LocalRemoteDesktop.Capture
                 // 只有鼠标更新的通知不能用来初始化桌面底图。
                 if (resource == null || (!_hasDesktop && frameInfo.LastPresentTime == 0))
                 {
-                    ReleaseFrameNoThrow();
+                    ReleaseFrame();
                     return false;
                 }
 
@@ -288,6 +288,12 @@ namespace LocalRemoteDesktop.Capture
                     var desc = texture.Description;
 
                     sizeChanged = Width != desc.Width || Height != desc.Height || _sourceFormat != desc.Format;
+                    // 硬件光标独立移动时桌面像素没变。必须先核对纹理尺寸与格式，不能漏掉换屏或补图。
+                    if (ShouldSkipPointerUpdate(frameInfo, forceFullFrame, sizeChanged))
+                    {
+                        ReleaseFrame();
+                        return false;
+                    }
                     if (sizeChanged)
                     {
                         ResetConversion();
@@ -342,6 +348,12 @@ namespace LocalRemoteDesktop.Capture
             {
                 resource?.Dispose();
             }
+        }
+
+        private bool ShouldSkipPointerUpdate(OutputDuplicateFrameInformation info, bool forceFullFrame, bool sizeChanged)
+        {
+            return _hasDesktop && !forceFullFrame && !sizeChanged && !_refreshColor &&
+                   info.LastPresentTime == 0 && info.LastMouseUpdateTime != 0 && info.TotalMetadataBufferSize == 0;
         }
 
         /// <summary>

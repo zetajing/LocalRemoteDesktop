@@ -48,6 +48,9 @@ internal static partial class SessionTests
             Check(Field(window, "_canvas").GetValue(window) == null, "stale frame after resize");
             Call(window, "ReportFirstFrameError", "test");
             Call(window, "DisplayPixels", newTile, 1280, 720);
+            Check((int)Field(window, "_needsFullFrame").GetValue(window) == 1, "stale full cleared recovery");
+            Field(newTile, "RecoveryGeneration").SetValue(newTile, Field(window, "_recoveryGeneration").GetValue(window));
+            Call(window, "DisplayPixels", newTile, 1280, 720);
             var canvas = (WriteableBitmap)Field(window, "_canvas").GetValue(window);
             Check(canvas.PixelWidth == 1280 && canvas.PixelHeight == 720, "wrong resolution");
             Check((int)Field(window, "_needsFullFrame").GetValue(window) == 0, "recovery flag");
@@ -225,7 +228,7 @@ internal static partial class SessionTests
             Field(window, "_client").SetValue(window, client);
             client.FrameReceived += frame => Call(window, "OnFrameReceived", frame);
             Check(client.Connect("127.0.0.1", port), "file connect");
-            Field(window, "_isConnected").SetValue(window, true);
+            Check((bool)Call(window, "StartSessionWorkers"), "file worker startup");
             using (var peer = listener.AcceptTcpClient())
             {
                 peer.ReceiveTimeout = 4000;
@@ -319,6 +322,9 @@ internal static partial class SessionTests
                 return 0;
             listener.Start();
             int port = ((IPEndPoint)listener.LocalEndpoint).Port;
+            TestBacklog();
+            TestWorkerShutdown(listener, port);
+            TestFileReceiver();
             TestCanvas();
             TestRecovery(listener, port);
             TestCommands(listener, port);

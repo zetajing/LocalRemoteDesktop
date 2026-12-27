@@ -24,6 +24,21 @@ internal static partial class SessionTests
 
     private static void TestHdr()
     {
+        using (var capture = new DXGICapture())
+        {
+            var info = new OutputDuplicateFrameInformation { LastMouseUpdateTime = 1 };
+            Check(!(bool)Call(capture, "ShouldSkipPointerUpdate", info, false, false), "missing desktop");
+            Field(capture, "_hasDesktop").SetValue(capture, true);
+            Check((bool)Call(capture, "ShouldSkipPointerUpdate", info, false, false), "pointer only");
+            Check(!(bool)Call(capture, "ShouldSkipPointerUpdate", info, true, false), "forced refresh");
+            Check(!(bool)Call(capture, "ShouldSkipPointerUpdate", info, false, true), "size change");
+            Field(capture, "_refreshColor").SetValue(capture, true);
+            Check(!(bool)Call(capture, "ShouldSkipPointerUpdate", info, false, false), "white level change");
+            Field(capture, "_refreshColor").SetValue(capture, false);
+            info.LastPresentTime = 1;
+            Check(!(bool)Call(capture, "ShouldSkipPointerUpdate", info, false, false), "desktop update");
+            Console.WriteLine("PASS pointer-only filter and full refresh exceptions");
+        }
         var display = CreateDisplay();
         Call(display, "Update", true, null);
         Check(Scale(display) == 1, "reference white");
