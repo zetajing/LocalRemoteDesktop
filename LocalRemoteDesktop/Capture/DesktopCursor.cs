@@ -30,6 +30,27 @@ namespace LocalRemoteDesktop.Capture
         [DllImport("user32.dll", EntryPoint = "GetCursorInfo", SetLastError = true)]
         private static extern bool GetCursorInfoNative(ref CURSORINFO info);
 
+        [DllImport("user32.dll")]
+        private static extern int ShowCursor(bool show);
+
+        /// <summary>
+        /// GDI 截图会把系统光标烤进位图，与客户端光标叠加层形成双光标。
+        /// 截图期间临时隐藏光标，结束后立即恢复（DXGI 采集本身不含光标，无需此操作）。
+        /// </summary>
+        internal sealed class GdiCursorSuppressor : IDisposable
+        {
+            private bool _hidden;
+            public GdiCursorSuppressor()
+            {
+                _hidden = ShowCursor(false) < 0;
+            }
+            public void Dispose()
+            {
+                if (_hidden)
+                    ShowCursor(true);
+            }
+        }
+
         /// <summary>获取光标屏幕物理像素坐标与是否显示；失败返回 false。</summary>
         internal static bool TryGet(out int x, out int y, out bool visible)
         {

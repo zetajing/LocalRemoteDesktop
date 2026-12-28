@@ -135,6 +135,8 @@ internal static partial class SessionTests
             PumpClient(window, 50);
             Check(cursor_image.Visibility == Visibility.Visible, "cursor not shown");
             Check(image.Cursor == Cursors.None, "local cursor not hidden over remote cursor");
+            var host = (Grid)window.FindName("ViewportHost");
+            Check(host.Cursor == Cursors.None && host.ForceCursor, "viewport host local cursor not force-hidden");
             double scale = image.Width / 256.0;
             Check(Math.Abs(Canvas.GetLeft(cursor_image) - 50 * scale) < 1.0, "cursor x position");
             Check(Math.Abs(Canvas.GetTop(cursor_image) - 60 * scale) < 1.0, "cursor y position");
@@ -169,6 +171,7 @@ internal static partial class SessionTests
             PumpClient(window, 50);
             Check(cursor_image.Visibility == Visibility.Collapsed, "cursor not hidden");
             Check(image.Cursor == Cursors.Arrow, "local cursor not restored");
+            Check(host.Cursor == Cursors.Arrow && !host.ForceCursor, "viewport host cursor not restored");
             Console.WriteLine("PASS client cursor overlay show/move/hide, hotspot alignment and local cursor swap");
         }
         finally

@@ -910,6 +910,11 @@ namespace LocalRemoteDesktop
                 return;
             bool remote_cursor_active = _cursorReceived && _cursorVisible;
             RemoteImage.Cursor = remote_cursor_active ? Cursors.None : Cursors.Arrow;
+            // 在整个视图宿主上强制隐藏本地光标，避免本地箭头与远端叠加层同时出现（双光标）。
+            // ForceCursor 使其覆盖子元素；工具栏在宿主之外，不受影响。
+            ViewportHost.ForceCursor = remote_cursor_active;
+            ViewportHost.Cursor = remote_cursor_active ? Cursors.None : Cursors.Arrow;
+            Viewport.Cursor = remote_cursor_active ? Cursors.None : Cursors.Arrow;
             bool show = remote_cursor_active && _remoteWidth > 0 && RemoteImage.Width > 0;
             RemoteCursorImage.Visibility = show ? Visibility.Visible : Visibility.Collapsed;
             if (!show)

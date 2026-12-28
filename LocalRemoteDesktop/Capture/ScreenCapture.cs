@@ -950,6 +950,7 @@ namespace LocalRemoteDesktop.Capture
                 using (var bmp = new Bitmap(width, height, PixelFormat.Format32bppArgb))
                 {
                     using (var g = Graphics.FromImage(bmp))
+                    using (new DesktopCursor.GdiCursorSuppressor())
                     {
                         g.CopyFromScreen(bounds.X, bounds.Y, 0, 0, bounds.Size,
                             CopyPixelOperation.SourceCopy);
