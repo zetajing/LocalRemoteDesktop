@@ -55,12 +55,18 @@ namespace LocalRemoteDesktop.Models
         // 区域坐标 X、Y 和宽高各占 2 字节。旧版整屏 JPEG 没有这段头。
         internal const int TileHeaderSize = 8;
 
+        // 新会话能力扩展：SessionInfo 第 2 字节为文件编号版本 1，第 3 字节为分块/画质协议版本 2。
+        internal const byte TileProtocolVersion = 2;
+        internal const byte QualityProtocolVersion = 1;
+        internal const int QualityStateHeaderSize = 12;
+
         public FrameType Type { get; set; }
         public byte[] Payload { get; set; } = Array.Empty<byte>();
 
         private FrameBuffers _pool;
         private MemoryStream _buffer;
         private byte[] _tileHeader;
+        private int _payloadOffset;
         internal int ValidLength { get; private set; } = -1;
         internal int PayloadLength => ValidLength < 0 ? Payload.Length : ValidLength;
 
@@ -78,17 +84,29 @@ namespace LocalRemoteDesktop.Models
             Payload = payload ?? Array.Empty<byte>();
         }
 
+        // 发送线程复用同一块批次缓冲区时使用；只在当前 SendForSession 同步写入期间有效。
+        internal ProtocolFrame(FrameType type, byte[] buffer, int payloadOffset, int payloadLength)
+        {
+            Type = type;
+            Payload = buffer ?? Array.Empty<byte>();
+            _payloadOffset = payloadOffset;
+            ValidLength = payloadLength;
+        }
+
         /// <summary>序列化为字节数组</summary>
         public byte[] Serialize()
         {
             var payload = Payload ?? Array.Empty<byte>();
-            ValidatePayloadLength(Type, payload.Length);
+            int length = PayloadLength;
+            ValidatePayloadLength(Type, length);
+            if (length < 0 || _payloadOffset < 0 || _payloadOffset > payload.Length - length)
+                throw new InvalidDataException("发送长度超出缓冲区");
 
-            var result = new byte[5 + payload.Length];
+            var result = new byte[5 + length];
             result[0] = (byte)Type;
-            WriteInt32LittleEndian(result, 1, payload.Length);
-            if (payload.Length > 0)
-                Buffer.BlockCopy(payload, 0, result, 5, payload.Length);
+            WriteInt32LittleEndian(result, 1, length);
+            if (length > 0)
+                Buffer.BlockCopy(payload, _payloadOffset, result, 5, length);
             return result;
         }
 
@@ -139,7 +157,7 @@ namespace LocalRemoteDesktop.Models
             var payloadLength = ReadInt32LittleEndian(header, 1);
             ValidatePayloadLength(type, payloadLength);
 
-            if (type == FrameType.TileImage && pool != null)
+            if ((type == FrameType.TileImage || type == FrameType.TileBatch) && pool != null)
             {
                 var buffer = pool.Rent();
                 try
@@ -174,7 +192,7 @@ namespace LocalRemoteDesktop.Models
             int prefix = _tileHeader?.Length ?? 0;
             int length = PayloadLength;
             ValidatePayloadLength(Type, length + prefix);
-            if (length < 0 || length > Payload.Length)
+            if (length < 0 || _payloadOffset < 0 || _payloadOffset > Payload.Length - length)
                 throw new InvalidDataException("发送长度超出缓冲区");
 
             var header = new byte[5 + prefix];
@@ -186,13 +204,13 @@ namespace LocalRemoteDesktop.Models
             {
                 // 键鼠等小包一次写出，避免开启 NoDelay 后每条指令拆成两次网络发送。
                 Array.Resize(ref header, 5 + prefix + length);
-                Buffer.BlockCopy(Payload, 0, header, 5 + prefix, length);
+                Buffer.BlockCopy(Payload, _payloadOffset, header, 5 + prefix, length);
                 stream.Write(header, 0, header.Length);
                 return;
             }
             stream.Write(header, 0, header.Length);
             if (length > 0)
-                stream.Write(Payload, 0, length);
+                stream.Write(Payload, _payloadOffset, length);
         }
 
         internal static ProtocolFrame FromTileBuffer(Capture.ScreenCapture.TileInfo tile)
@@ -201,7 +219,8 @@ namespace LocalRemoteDesktop.Models
             return new ProtocolFrame(FrameType.TileImage, tile.JpegData)
             {
                 _tileHeader = header.Payload,
-                ValidLength = tile.JpegLength
+                ValidLength = tile.JpegLength,
+                _payloadOffset = tile.DataOffset
             };
         }
 
@@ -254,10 +273,17 @@ namespace LocalRemoteDesktop.Models
             return new ProtocolFrame(type, BitConverter.GetBytes(virtualKey));
         }
 
-        /// <summary>构造会话能力帧</summary>
+        /// <summary>构造旧版会话能力帧（1 字节权限），兼容既有测试与旧协议。</summary>
         public static ProtocolFrame CreateSessionInfo(SessionPermissions permissions)
         {
             return new ProtocolFrame(FrameType.SessionInfo, new[] { (byte)permissions });
+        }
+
+        /// <summary>构造新版会话能力帧：权限 + 文件编号版本 1 + 分块/画质协议版本 2。</summary>
+        internal static ProtocolFrame CreateServerSessionInfo(SessionPermissions permissions)
+        {
+            return new ProtocolFrame(FrameType.SessionInfo,
+                new[] { (byte)permissions, (byte)1, TileProtocolVersion });
         }
 
         /// <summary>解析会话能力帧；长度非法时返回 None，即按只读处理。</summary>
@@ -266,6 +292,89 @@ namespace LocalRemoteDesktop.Models
             if (payload == null || payload.Length < 1)
                 return SessionPermissions.None;
             return (SessionPermissions)payload[0];
+        }
+
+        /// <summary>旧被控端只发 1 字节权限，不包含分块/画质协议扩展。</summary>
+        internal static bool SupportsTileProtocol(byte[] payload)
+        {
+            return payload != null && payload.Length >= 3 && payload[2] == TileProtocolVersion;
+        }
+
+        internal static bool SupportsFileIds(byte[] payload)
+        {
+            return payload != null && payload.Length > 1 && payload[1] == 1;
+        }
+
+        /// <summary>构造控制端画质请求：协议版本、模式、JPEG 质量、保留字节。</summary>
+        internal static ProtocolFrame CreateQualityRequest(ImageQualityMode mode, int jpegQuality)
+        {
+            int quality = mode == ImageQualityMode.Lossless ? 0 : Math.Max(10, Math.Min(100, jpegQuality));
+            return new ProtocolFrame(FrameType.QualityRequest,
+                new[] { QualityProtocolVersion, (byte)mode, (byte)quality, (byte)0 });
+        }
+
+        internal static bool TryParseQualityRequest(byte[] payload, out ImageQualityMode mode, out int jpegQuality)
+        {
+            mode = ImageQualityMode.HighDefinition;
+            jpegQuality = 95;
+            if (payload == null || payload.Length < 3 || payload[0] != QualityProtocolVersion)
+                return false;
+            if (payload[1] > (byte)ImageQualityMode.Lossless)
+                return false;
+            mode = (ImageQualityMode)payload[1];
+            if (mode == ImageQualityMode.Lossless)
+                jpegQuality = 0;
+            else
+                jpegQuality = payload[2] < 10 ? 10 : payload[2] > 100 ? 100 : payload[2];
+            return true;
+        }
+
+        /// <summary>构造实际生效画质帧，末尾附带 UTF-8 编码器描述，供控制端显示和日志定位。</summary>
+        internal static ProtocolFrame CreateQualityState(QualityStateInfo state)
+        {
+            var description = System.Text.Encoding.UTF8.GetBytes(state.Description ?? string.Empty);
+            var data = new byte[QualityStateHeaderSize + description.Length];
+            data[0] = QualityProtocolVersion;
+            data[1] = (byte)state.Mode;
+            data[2] = (byte)Math.Max(0, Math.Min(100, state.JpegQuality));
+            data[3] = state.Chroma;
+            data[4] = state.EncoderType;
+            data[5] = state.Flags;
+            data[6] = (byte)Math.Max(16, Math.Min(255, state.TileSize));
+            Buffer.BlockCopy(BitConverter.GetBytes((ushort)Math.Max(0, Math.Min(65535, state.StaticRefreshMilliseconds))),
+                0, data, 7, 2);
+            Buffer.BlockCopy(BitConverter.GetBytes((ushort)Math.Max(0, Math.Min(65535, state.TargetFps))),
+                0, data, 9, 2);
+            data[11] = state.UpdateFlags;
+            Buffer.BlockCopy(description, 0, data, QualityStateHeaderSize, description.Length);
+            return new ProtocolFrame(FrameType.QualityState, data);
+        }
+
+        internal static bool TryParseQualityState(byte[] payload, out QualityStateInfo state)
+        {
+            state = null;
+            if (payload == null || payload.Length < QualityStateHeaderSize ||
+                payload[0] != QualityProtocolVersion || payload[1] > (byte)ImageQualityMode.Lossless)
+                return false;
+
+            int description_length = payload.Length - QualityStateHeaderSize;
+            string description = description_length > 0
+                ? System.Text.Encoding.UTF8.GetString(payload, QualityStateHeaderSize, description_length)
+                : string.Empty;
+            state = new QualityStateInfo
+            {
+                Mode = (ImageQualityMode)payload[1],
+                JpegQuality = payload[2],
+                Chroma = payload[3],
+                EncoderType = payload[4],
+                Flags = payload[5],
+                TileSize = payload[6],
+                StaticRefreshMilliseconds = BitConverter.ToUInt16(payload, 7),
+                TargetFps = BitConverter.ToUInt16(payload, 9),
+                UpdateFlags = payload[11],
+                Description = description,
+            };
+            return true;
         }
 
         /// <summary>构造 Tile 帧 — payload: [2byte X][2byte Y][2byte W][2byte H][JPEG]</summary>
@@ -302,6 +411,7 @@ namespace LocalRemoteDesktop.Models
                 case FrameType.ScreenInfo:
                 case FrameType.SessionInfo:
                 case FrameType.RequestFullFrame:
+                case FrameType.QualityRequest:
                 case FrameType.TileEnd:
                 case FrameType.MouseMove:
                 case FrameType.MouseLeftDown:
@@ -312,6 +422,10 @@ namespace LocalRemoteDesktop.Models
                 case FrameType.KeyDown:
                 case FrameType.KeyUp:
                     return payloadLength <= 16;
+                case FrameType.QualityState:
+                    return payloadLength <= 1024;
+                case FrameType.TileBatch:
+                    return payloadLength >= TileBatchProtocol.HeaderSize && payloadLength <= 2 * 1024 * 1024;
                 case FrameType.FileData:
                 case FrameType.FileEnvelope:
                     return payloadLength <= 256 * 1024 + 9;

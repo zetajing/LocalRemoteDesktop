@@ -4,7 +4,9 @@ using System.IO;
 using System.Collections.Generic;
 using System.Threading;
 using System.Windows;
+using System.Windows.Controls;
 using System.Windows.Input;
+using System.Windows.Media;
 using LocalRemoteDesktop.Models;
 using LocalRemoteDesktop.Network;
 using LocalRemoteDesktop.Utils;
@@ -16,7 +18,6 @@ namespace LocalRemoteDesktop
         private RemoteClient _client;
         private volatile bool _isConnected;
         private bool _isFullscreen = true;
-        private System.Windows.Forms.Screen _screen;
         private int _remoteWidth, _remoteHeight; // 远程桌面分辨率
         private bool _statsBarPinned; // F12 固定显示
         private readonly string _targetHost;
@@ -48,10 +49,64 @@ namespace LocalRemoteDesktop
         private volatile bool _hasReceivedFrame;
         private int _hasReportedFrameError;
         private int _screenVersion;
+        private readonly object _sizeLock = new object();
         private int _incomingWidth, _incomingHeight;
         private int _needsFullFrame;
         private bool _skipPatches;
         private int _recoveryGeneration;
+        private long _lastFullRequestTicks;
+
+        // 画质协商与新分块协议状态
+        private AppSettings _settings;
+        private bool _serverSupportsTileProtocol;
+        private bool _qualityRequestSent;
+        private bool _hasQualityState;
+        private QualityStateInfo _effectiveQuality;
+        private bool _suppressQualityEvents;
+        private bool _suppressDisplayEvents;
+
+        // 显示比例与物理像素 1:1：1 个远程像素对应 1 个屏幕物理像素，
+        // WPF 使用 DIP，因此显示尺寸要除以当前显示器 DPI 缩放。
+        private enum DisplayScaleKind
+        {
+            Fit,
+            HighQualityFit,
+            OneToOne,
+            Custom,
+        }
+
+        private const int EdgePanMarginDips = 24;
+        private const double EdgePanStepDips = 18;
+        private const int EdgePanIntervalMilliseconds = 16;
+        private const int DefaultTileSize = 128;
+        private const int MaxBatchDecodeBytes = 16 * 1024 * 1024;
+        private const int MaxBatchQueueItems = 256;
+        private const int MaxBatchQueueBytes = 32 * 1024 * 1024;
+        private static readonly long FullFrameStallTimeoutTicks =
+            3L * System.Diagnostics.Stopwatch.Frequency;
+        private DisplayScaleKind _displayScaleKind = DisplayScaleKind.Fit;
+        private double _customScalePercent = 100;
+        private bool _isUpdatingLayout;
+        private long _lastEdgePanTicks;
+
+        // 分块版本保护：固定容量数组，随分辨率重建，不随运行时间增长。
+        private uint[] _tileVersions;
+        private bool[] _tileLossy;
+        private int _tileColumns;
+        private int _tileRows;
+        private int _tileSize = DefaultTileSize;
+        private byte[] _batchDecodedPixels;
+        private byte[] _rowStagingPixels;
+        private readonly Queue<TileFrame> _batchQueue = new Queue<TileFrame>();
+        private int _batchQueuedBytes;
+        private bool _isDecodingBatch;
+        private bool[] _fullFrameReceived;
+        private volatile bool _hasTileBase;
+        private volatile bool _fullFrameInProgress;
+        private uint _fullFrameSequence;
+        private int _fullFrameExpectedTiles;
+        private int _fullFrameAppliedCount;
+        private long _fullFrameStartedTicks;
 
         public ClientWindow(string host, int port)
         {
@@ -64,7 +119,8 @@ namespace LocalRemoteDesktop
             _targetPort = port;
 
             InitializeComponent();
-            _screen = System.Windows.Forms.Screen.PrimaryScreen;
+            _settings = AppSettings.Load();
+            LoadSettingsIntoControls();
             Title = $"远程桌面控制 - {_targetHost}:{_targetPort}";
             GoFullscreen();
 
@@ -99,10 +155,12 @@ namespace LocalRemoteDesktop
             _isFullscreen = true;
             WindowStyle = WindowStyle.None;
             WindowState = WindowState.Normal;
-            Left = _screen.Bounds.X;
-            Top = _screen.Bounds.Y;
-            Width = _screen.Bounds.Width;
-            Height = _screen.Bounds.Height;
+            // WPF 的 Left/Top/Width/Height 是 DIP；Screen.Bounds 是物理像素，
+            // PerMonitorV2 下不能直接混用，否则 125%/150% DPI 会超出屏幕。
+            Left = 0;
+            Top = 0;
+            Width = SystemParameters.PrimaryScreenWidth;
+            Height = SystemParameters.PrimaryScreenHeight;
             Topmost = true;
             ModeText.Text = "窗口化";
             ModeIcon.Text = "\uE73F";
@@ -114,10 +172,10 @@ namespace LocalRemoteDesktop
             WindowStyle = WindowStyle.SingleBorderWindow;
             WindowState = WindowState.Normal;
             Topmost = false;
-            Width = _screen.Bounds.Width * 0.75;
-            Height = _screen.Bounds.Height * 0.75;
-            Left = (_screen.Bounds.Width - Width) / 2;
-            Top = (_screen.Bounds.Height - Height) / 2;
+            Width = SystemParameters.PrimaryScreenWidth * 0.75;
+            Height = SystemParameters.PrimaryScreenHeight * 0.75;
+            Left = (SystemParameters.PrimaryScreenWidth - Width) / 2;
+            Top = (SystemParameters.PrimaryScreenHeight - Height) / 2;
             ModeText.Text = "全屏";
             ModeIcon.Text = "\uE740";
         }
@@ -132,10 +190,289 @@ namespace LocalRemoteDesktop
 
         #endregion
 
+        #region 显示比例与物理像素 1:1
+
+        private bool IsFitMode()
+            => _displayScaleKind == DisplayScaleKind.Fit || _displayScaleKind == DisplayScaleKind.HighQualityFit;
+
+        private void OnViewportSizeChanged(object sender, SizeChangedEventArgs e)
+        {
+            UpdateDisplayLayout();
+        }
+
+        protected override void OnDpiChanged(DpiScale oldDpi, DpiScale newDpi)
+        {
+            base.OnDpiChanged(oldDpi, newDpi);
+            UpdateDisplayLayout();
+        }
+
+        private void OnDisplayScaleChanged(object sender, SelectionChangedEventArgs e)
+        {
+            if (_suppressDisplayEvents || !(DisplayScaleCombo.SelectedItem is ComboBoxItem item) ||
+                item.Tag == null)
+                return;
+            ApplyDisplayScaleKey(item.Tag.ToString(), true);
+            RemoteImage.Focus();
+        }
+
+        private void ApplyDisplayScaleKey(string key, bool save)
+        {
+            string normalized = AppSettings.NormalizeDisplayScale(key) ?? "fit";
+            if (normalized == "fit")
+            {
+                _displayScaleKind = DisplayScaleKind.Fit;
+            }
+            else if (normalized == "hd")
+            {
+                _displayScaleKind = DisplayScaleKind.HighQualityFit;
+            }
+            else if (normalized == "1:1")
+            {
+                _displayScaleKind = DisplayScaleKind.OneToOne;
+                _customScalePercent = 100;
+            }
+            else
+            {
+                _displayScaleKind = DisplayScaleKind.Custom;
+                _customScalePercent = Math.Max(10, Math.Min(800,
+                    double.Parse(normalized, System.Globalization.CultureInfo.InvariantCulture)));
+            }
+
+            bool previous_suppress = _suppressDisplayEvents;
+            _suppressDisplayEvents = true;
+            foreach (ComboBoxItem item in DisplayScaleCombo.Items)
+            {
+                if (item.Tag != null && string.Equals(item.Tag.ToString(), normalized,
+                        StringComparison.OrdinalIgnoreCase))
+                {
+                    DisplayScaleCombo.SelectedItem = item;
+                    break;
+                }
+            }
+            _suppressDisplayEvents = previous_suppress;
+
+            if (save && _settings != null)
+            {
+                _settings.DisplayScale = normalized;
+                SaveSettings();
+            }
+            UpdateDisplayLayout();
+        }
+
+        private void GetDpiScale(out double dpi_x, out double dpi_y)
+        {
+            dpi_x = 1;
+            dpi_y = 1;
+            var source = PresentationSource.FromVisual(this);
+            if (source?.CompositionTarget == null)
+                return;
+            var transform = source.CompositionTarget.TransformToDevice;
+            if (transform.M11 > 0.1)
+                dpi_x = transform.M11;
+            if (transform.M22 > 0.1)
+                dpi_y = transform.M22;
+        }
+
+        private void UpdateDisplayLayout()
+        {
+            if (_isUpdatingLayout || _isClosing || _remoteWidth <= 0 || _remoteHeight <= 0)
+                return;
+            double view_width = Viewport.ActualWidth;
+            double view_height = Viewport.ActualHeight;
+            if (view_width <= 1 || view_height <= 1)
+                return;
+
+            GetDpiScale(out double dpi_x, out double dpi_y);
+            bool is_fit = IsFitMode();
+            bool was_zoom = !is_fit && ViewportHost.Width > view_width + 0.5;
+            double center_x = 0.5, center_y = 0.5;
+            if (was_zoom && ViewportHost.Width > 0 && ViewportHost.Height > 0)
+            {
+                center_x = (Viewport.HorizontalOffset + view_width / 2) / ViewportHost.Width;
+                center_y = (Viewport.VerticalOffset + view_height / 2) / ViewportHost.Height;
+            }
+
+            CalculateDisplayLayout(_remoteWidth, _remoteHeight, view_width, view_height, dpi_x, dpi_y,
+                _displayScaleKind == DisplayScaleKind.Fit,
+                _displayScaleKind == DisplayScaleKind.HighQualityFit,
+                _displayScaleKind == DisplayScaleKind.OneToOne, _customScalePercent,
+                out double image_width, out double image_height,
+                out double host_width, out double host_height);
+            if (image_width <= 0 || image_height <= 0)
+                return;
+
+            _isUpdatingLayout = true;
+            try
+            {
+                Viewport.HorizontalScrollBarVisibility = is_fit
+                    ? ScrollBarVisibility.Disabled : ScrollBarVisibility.Auto;
+                Viewport.VerticalScrollBarVisibility = is_fit
+                    ? ScrollBarVisibility.Disabled : ScrollBarVisibility.Auto;
+                if (_displayScaleKind == DisplayScaleKind.OneToOne)
+                    RenderOptions.SetBitmapScalingMode(RemoteImage, BitmapScalingMode.NearestNeighbor);
+                else if (_displayScaleKind == DisplayScaleKind.Fit)
+                    RenderOptions.SetBitmapScalingMode(RemoteImage, BitmapScalingMode.Linear);
+                else
+                    RenderOptions.SetBitmapScalingMode(RemoteImage, BitmapScalingMode.HighQuality);
+
+                ViewportHost.Width = Math.Max(1, host_width);
+                ViewportHost.Height = Math.Max(1, host_height);
+                RemoteImage.Width = Math.Max(1, image_width);
+                RemoteImage.Height = Math.Max(1, image_height);
+                Viewport.UpdateLayout();
+
+                if (!is_fit && was_zoom)
+                {
+                    double offset_x = center_x * host_width - view_width / 2;
+                    double offset_y = center_y * host_height - view_height / 2;
+                    offset_x = Math.Max(0, Math.Min(Viewport.ScrollableWidth, offset_x));
+                    offset_y = Math.Max(0, Math.Min(Viewport.ScrollableHeight, offset_y));
+                    Viewport.ScrollToHorizontalOffset(offset_x);
+                    Viewport.ScrollToVerticalOffset(offset_y);
+                }
+                else if (!was_zoom)
+                {
+                    Viewport.ScrollToHorizontalOffset(0);
+                    Viewport.ScrollToVerticalOffset(0);
+                }
+            }
+            finally
+            {
+                _isUpdatingLayout = false;
+            }
+        }
+
+        // 独立计算方法便于离线验证 DPI 与 1:1 物理像素换算。
+        private static void CalculateDisplayLayout(int remote_width, int remote_height,
+            double view_width, double view_height, double dpi_x, double dpi_y,
+            bool is_fit, bool is_hd_fit, bool is_one_to_one, double custom_percent,
+            out double image_width, out double image_height, out double host_width, out double host_height)
+        {
+            image_width = image_height = host_width = host_height = 0;
+            if (remote_width <= 0 || remote_height <= 0 || view_width <= 0 || view_height <= 0)
+                return;
+            if (is_fit || is_hd_fit)
+            {
+                double scale = Math.Min(view_width / remote_width, view_height / remote_height);
+                image_width = remote_width * scale;
+                image_height = remote_height * scale;
+                host_width = view_width;
+                host_height = view_height;
+                return;
+            }
+
+            double zoom = is_one_to_one ? 1.0 : Math.Max(0.1, custom_percent / 100.0);
+            if (dpi_x <= 0.1)
+                dpi_x = 1.0;
+            if (dpi_y <= 0.1)
+                dpi_y = 1.0;
+            image_width = remote_width * zoom / dpi_x;
+            image_height = remote_height * zoom / dpi_y;
+            host_width = Math.Max(view_width, image_width);
+            host_height = Math.Max(view_height, image_height);
+        }
+
+        private void AdjustZoomByWheel(int delta)
+        {
+            if (delta == 0)
+                return;
+            double[] steps = { 75, 100, 125, 150, 200 };
+            double current = _displayScaleKind == DisplayScaleKind.Custom ? _customScalePercent : 100;
+            int index = 0;
+            for (int i = 0; i < steps.Length; i++)
+            {
+                if (steps[i] <= current + 0.01)
+                    index = i;
+            }
+            if (delta > 0 && current >= steps[index] - 0.01)
+                index = Math.Min(steps.Length - 1, index + 1);
+            else if (delta < 0 && current <= steps[index] + 0.01)
+                index = Math.Max(0, index - 1);
+            ApplyDisplayScaleKey(((int)steps[index]).ToString(
+                System.Globalization.CultureInfo.InvariantCulture), true);
+        }
+
+        private void TryAutoPanViewport(MouseEventArgs e)
+        {
+            if (IsFitMode() || _isClosing || StatsBar.IsMouseOver)
+                return;
+            double view_width = Viewport.ActualWidth;
+            double view_height = Viewport.ActualHeight;
+            if (ViewportHost.Width <= view_width + 0.5 && ViewportHost.Height <= view_height + 0.5)
+                return;
+            Point position = e.GetPosition(Viewport);
+            if (position.X < 0 || position.Y < 0 || position.X > view_width || position.Y > view_height)
+                return;
+            long now = System.Diagnostics.Stopwatch.GetTimestamp();
+            if (_lastEdgePanTicks != 0 &&
+                (now - _lastEdgePanTicks) * 1000 / System.Diagnostics.Stopwatch.Frequency <
+                EdgePanIntervalMilliseconds)
+                return;
+
+            double delta_x = 0, delta_y = 0;
+            if (position.X <= EdgePanMarginDips)
+                delta_x = -EdgePanStepDips;
+            else if (position.X >= view_width - EdgePanMarginDips)
+                delta_x = EdgePanStepDips;
+            if (position.Y <= EdgePanMarginDips)
+                delta_y = -EdgePanStepDips;
+            else if (position.Y >= view_height - EdgePanMarginDips)
+                delta_y = EdgePanStepDips;
+            if (delta_x == 0 && delta_y == 0)
+                return;
+            _lastEdgePanTicks = now;
+            double offset_x = Math.Max(0, Math.Min(Viewport.ScrollableWidth,
+                Viewport.HorizontalOffset + delta_x));
+            double offset_y = Math.Max(0, Math.Min(Viewport.ScrollableHeight,
+                Viewport.VerticalOffset + delta_y));
+            Viewport.ScrollToHorizontalOffset(offset_x);
+            Viewport.ScrollToVerticalOffset(offset_y);
+        }
+
+        private static bool IsWithinScrollBar(object source)
+        {
+            var dependency = source as DependencyObject;
+            while (dependency != null)
+            {
+                if (dependency is System.Windows.Controls.Primitives.ScrollBar)
+                    return true;
+                if (dependency is Visual)
+                    dependency = VisualTreeHelper.GetParent(dependency);
+                else
+                    dependency = LogicalTreeHelper.GetParent(dependency);
+            }
+            return false;
+        }
+
+        #endregion
+
         private void OnLoaded(object sender, RoutedEventArgs e)
         {
             RemoteImage.Focus();
+            UpdateDisplayLayout();
             ThreadPool.QueueUserWorkItem(_ => ConnectToServer());
+        }
+
+        private void LoadSettingsIntoControls()
+        {
+            _suppressQualityEvents = true;
+            foreach (ComboBoxItem item in QualityCombo.Items)
+            {
+                if (item.Tag != null && int.TryParse(item.Tag.ToString(), out int mode) &&
+                    mode == (int)_settings.QualityMode)
+                {
+                    QualityCombo.SelectedItem = item;
+                    break;
+                }
+            }
+            QualityCombo.IsEnabled = false;
+            _suppressQualityEvents = false;
+            QualityStatusText.Text = "等待连接";
+            QualityStatusText.ToolTip = "连接新版被控端后可在当前会话切换画质";
+
+            _suppressDisplayEvents = true;
+            ApplyDisplayScaleKey(_settings.DisplayScale, false);
+            _suppressDisplayEvents = false;
         }
 
         private void ConnectToServer()
@@ -222,12 +559,22 @@ namespace LocalRemoteDesktop
                     HandleTileImage(frame);
                     break;
 
+                case FrameType.TileBatch:
+                    if (Interlocked.Increment(ref _receivedImageCount) == 1)
+                        FrameDiagnostics.RecordEvent($"控制端收到首个分块批次，{frame.PayloadLength} 字节");
+                    HandleTileBatch(frame);
+                    break;
+
                 case FrameType.TileEnd:
                     HandleTileEnd();
                     break;
 
                 case FrameType.SessionInfo:
                     HandleSessionInfo(frame);
+                    break;
+
+                case FrameType.QualityState:
+                    HandleQualityState(frame);
                     break;
 
                 case FrameType.FileAccept:
@@ -252,7 +599,7 @@ namespace LocalRemoteDesktop
                     {
                         long sentTicks = BitConverter.ToInt64(frame.Payload, 0);
                         long rttTicks = System.Diagnostics.Stopwatch.GetTimestamp() - sentTicks;
-                        if (Volatile.Read(ref _needsFullFrame) != 0)
+                        if (ShouldRequestFullFrameOnHeartbeat())
                             _client?.QueueCommand(new ProtocolFrame(FrameType.RequestFullFrame, Array.Empty<byte>()));
                         if (rttTicks < 0)
                             break;
@@ -270,6 +617,184 @@ namespace LocalRemoteDesktop
         {
             var permissions = ProtocolFrame.ParseSessionInfo(frame.Payload);
             UpdateSessionStatus(permissions);
+            bool supports_tile = ProtocolFrame.SupportsTileProtocol(frame.Payload);
+            _serverSupportsTileProtocol = supports_tile;
+            if (!supports_tile)
+            {
+                FrameDiagnostics.RecordEvent("被控端为旧版协议，控制端使用兼容 JPEG 显示");
+                PostUi(() =>
+                {
+                    _suppressQualityEvents = true;
+                    QualityCombo.SelectedIndex = -1;
+                    QualityCombo.IsEnabled = false;
+                    _suppressQualityEvents = false;
+                    QualityStatusText.Text = "旧版 JPEG";
+                    QualityStatusText.Foreground = new SolidColorBrush(Color.FromRgb(0xB9, 0xCA, 0xDE));
+                    QualityStatusText.ToolTip = "被控端为旧版本，不支持会话画质切换";
+                });
+                return;
+            }
+
+            PostUi(() =>
+            {
+                QualityCombo.IsEnabled = true;
+                if (!_hasQualityState)
+                {
+                    QualityStatusText.Text = "切换中…";
+                    QualityStatusText.ToolTip = "正在请求当前会话画质";
+                }
+            });
+            SendQualityRequestIfNeeded();
+        }
+
+        private void PostUi(Action action)
+        {
+            if (_isClosing || Dispatcher.HasShutdownStarted)
+                return;
+            try
+            {
+                Dispatcher.BeginInvoke(action);
+            }
+            catch (Exception ex)
+            {
+                System.Diagnostics.Debug.WriteLine($"[Client] PostUi failed: {ex.Message}");
+            }
+        }
+
+        /// <summary>
+        /// 心跳时检查补图请求。完整底图传输期间不重复请求；若传输超过 3 秒没有收尾，
+        /// 视为卡死并重新请求，避免最后一批丢失后永久停在半张底图。
+        /// </summary>
+        private bool ShouldRequestFullFrameOnHeartbeat()
+        {
+            if (Volatile.Read(ref _needsFullFrame) == 0)
+                return false;
+            if (_fullFrameInProgress)
+            {
+                long started = Interlocked.Read(ref _fullFrameStartedTicks);
+                if (started != 0 && System.Diagnostics.Stopwatch.GetTimestamp() - started < FullFrameStallTimeoutTicks)
+                    return false;
+                _fullFrameInProgress = false;
+                _hasTileBase = false;
+            }
+            return true;
+        }
+
+        private void SendQualityRequestIfNeeded()
+        {
+            if (_qualityRequestSent || !_serverSupportsTileProtocol || _client == null || _isClosing)
+                return;
+            var mode = _settings.QualityMode;
+            int quality = _settings.GetRequestedJpegQuality();
+            _qualityRequestSent = true;
+            _client.QueueCommand(ProtocolFrame.CreateQualityRequest(mode, quality));
+            FrameDiagnostics.RecordEvent($"控制端请求会话画质 {mode} Q{quality}");
+        }
+
+        private void OnQualitySelectionChanged(object sender, SelectionChangedEventArgs e)
+        {
+            if (_suppressQualityEvents || !(QualityCombo.SelectedItem is ComboBoxItem item) ||
+                item.Tag == null || !int.TryParse(item.Tag.ToString(), out int mode_value))
+                return;
+            var mode = (ImageQualityMode)mode_value;
+            _settings.QualityMode = mode;
+            SaveSettings();
+            RemoteImage.Focus();
+
+            if (!_serverSupportsTileProtocol || _client == null || !_isConnected)
+            {
+                if (!_serverSupportsTileProtocol && _hasQualityState == false)
+                    QualityStatusText.Text = "旧版不支持";
+                return;
+            }
+
+            int quality = _settings.GetRequestedJpegQuality();
+            _qualityRequestSent = true;
+            _client.QueueCommand(ProtocolFrame.CreateQualityRequest(mode, quality));
+            QualityStatusText.Text = "切换中…";
+            QualityStatusText.Foreground = new SolidColorBrush(Color.FromRgb(0xB9, 0xCA, 0xDE));
+            FrameDiagnostics.RecordEvent($"控制端切换会话画质 {mode} Q{quality}");
+        }
+
+        private void SaveSettings()
+        {
+            if (_settings == null || _settings.Save())
+                return;
+            QualityStatusText.ToolTip = "设置已应用，但 settings.ini 写入失败，请检查程序目录写入权限";
+            FileStatusText.Text = "设置保存失败：请检查程序目录写入权限";
+            FileStatusText.Visibility = Visibility.Visible;
+            ShowStatsBar();
+        }
+
+        private void HandleQualityState(ProtocolFrame frame)
+        {
+            if (!ProtocolFrame.TryParseQualityState(frame.Payload, out QualityStateInfo state))
+                return;
+            // 运行期编码器回退只更新实际画质显示，不打断当前画面；模式切换仍走完整底图刷新。
+            bool informational = (state.UpdateFlags & QualityStateInfo.UpdateNoFullRefresh) != 0 &&
+                _effectiveQuality != null && _effectiveQuality.Mode == state.Mode;
+            _effectiveQuality = state;
+            _hasQualityState = true;
+            FrameDiagnostics.RecordEvent("控制端收到画质状态：" + state.Description);
+
+            if (!informational)
+            {
+                lock (_pendingFrameLock)
+                {
+                    ClearBatchQueueLocked();
+                    _pendingFrame?.Owner?.ReleaseImage();
+                    _pendingFrame = null;
+                    _skipPatches = false;
+                    _recoveryGeneration++;
+                    Interlocked.Exchange(ref _needsFullFrame, 1);
+                    Interlocked.Exchange(ref _hasReportedFrameError, 0);
+                    Monitor.PulseAll(_pendingFrameLock);
+                }
+                // 旧模式下的解码结果不能覆盖新画质，等被控端随后发送的完整分块底图。
+                Interlocked.Increment(ref _screenVersion);
+                _hasTileBase = false;
+                _fullFrameInProgress = false;
+                _fullFrameSequence = 0;
+                _fullFrameExpectedTiles = 0;
+                _fullFrameAppliedCount = 0;
+                Interlocked.Exchange(ref _fullFrameStartedTicks, 0);
+            }
+
+            PostUi(() =>
+            {
+                if (_isClosing)
+                    return;
+                _suppressQualityEvents = true;
+                foreach (ComboBoxItem item in QualityCombo.Items)
+                {
+                    if (item.Tag != null && int.TryParse(item.Tag.ToString(), out int mode) &&
+                        mode == (int)state.Mode)
+                    {
+                        QualityCombo.SelectedItem = item;
+                        break;
+                    }
+                }
+                _suppressQualityEvents = false;
+                QualityCombo.IsEnabled = true;
+                bool fallback = state.Mode == ImageQualityMode.HighDefinition &&
+                    state.Chroma != QualityStateInfo.Chroma444;
+                QualityStatusText.Text = FormatQualityStatus(state);
+                QualityStatusText.Foreground = fallback
+                    ? new SolidColorBrush(Color.FromRgb(0xFF, 0xC1, 0x6B))
+                    : new SolidColorBrush(Color.FromRgb(0xB9, 0xCA, 0xDE));
+                QualityStatusText.ToolTip = state.Description;
+            });
+        }
+
+        private static string FormatQualityStatus(QualityStateInfo state)
+        {
+            if (state.Mode == ImageQualityMode.Lossless)
+                return "原画·无损";
+            if (state.Mode == ImageQualityMode.Smooth)
+                return $"流畅·4:2:0 Q{state.JpegQuality}";
+            if (state.Chroma == QualityStateInfo.Chroma444)
+                return $"高清·4:4:4 Q{state.JpegQuality}";
+            return $"高清·4:2:0 回退";
         }
 
         private void UpdateSessionStatus(SessionPermissions permissions)
@@ -290,7 +815,8 @@ namespace LocalRemoteDesktop
                 int length = frame.PayloadLength;
                 var bytes = frame.Payload;
                 int offset = 0;
-                int x = 0, y = 0, width = _incomingWidth, height = _incomingHeight;
+                GetIncomingSize(out int incoming_width, out int incoming_height);
+                int x = 0, y = 0, width = incoming_width, height = incoming_height;
                 if (!HasJpegHeader(bytes, length, 0))
                 {
                     offset = ProtocolFrame.TileHeaderSize;
@@ -310,7 +836,7 @@ namespace LocalRemoteDesktop
                     }
                 }
 
-                bool full = x == 0 && y == 0 && width == _incomingWidth && height == _incomingHeight;
+                bool full = x == 0 && y == 0 && width == incoming_width && height == incoming_height;
                 var pending = new TileFrame(_screenVersion, x, y, width, height, bytes)
                 {
                     Owner = frame,
@@ -359,14 +885,500 @@ namespace LocalRemoteDesktop
                 payload[offset + 1] == 0xD8 && payload[offset + 2] == 0xFF;
         }
 
+        /// <summary>
+        /// 解析分块批次并放入有界解码队列，接收线程不做同步等待；队列满时丢弃当前帧并要求完整底图，
+        /// 保证心跳和输入不会被解码/UI 卡顿拖住。
+        /// </summary>
+        private void HandleTileBatch(ProtocolFrame frame)
+        {
+            bool queued = false;
+            try
+            {
+                int payload_length = frame.PayloadLength;
+                var records = new List<TileRecordInfo>();
+                if (!TileBatchProtocol.TryParseHeader(frame.Payload, 0, payload_length,
+                        out TileBatchHeader header, out _, out string error) ||
+                    !TileBatchProtocol.TryParseRecords(frame.Payload, 0, payload_length, header,
+                        records, out error))
+                {
+                    ReportFirstFrameError(error ?? "分块批次无效");
+                    return;
+                }
+
+                bool is_full = header.IsFullFrameStart || header.IsFullFramePart;
+                var pending = TileFrame.CreateBatch(_screenVersion, header, records, frame,
+                    _recoveryGeneration);
+                bool start_worker = false;
+                lock (_pendingFrameLock)
+                {
+                    // 恢复期间只接受新的完整底图起始批次，其余批次直接丢弃，避免半帧覆盖。
+                    if (!header.IsFullFrameStart && _skipPatches)
+                        return;
+                    if (_isClosing || pending.Version != _screenVersion)
+                        return;
+                    if (header.IsFullFrameStart)
+                    {
+                        // 新完整底图开始：丢弃旧帧尚未解码的批次，避免旧画面占用队列。
+                        ClearBatchQueueLocked();
+                        _skipPatches = false;
+                    }
+                    else if (_batchQueue.Count >= MaxBatchQueueItems ||
+                             pending.PayloadBytes > MaxBatchQueueBytes - _batchQueuedBytes)
+                    {
+                        // 有界队列已满：立即失败并请求完整底图，不在接收线程等待。
+                        ClearBatchQueueLocked();
+                        _hasTileBase = false;
+                        _fullFrameInProgress = false;
+                        ReportFrameError("解码积压，重新请求底图", true);
+                        return;
+                    }
+                    pending.IsFullFrame = is_full;
+                    pending.RecoveryGeneration = _recoveryGeneration;
+                    _batchQueue.Enqueue(pending);
+                    _batchQueuedBytes += pending.PayloadBytes;
+                    queued = true;
+                    if (!_isDecodingBatch)
+                    {
+                        _isDecodingBatch = true;
+                        start_worker = true;
+                    }
+                }
+                if (start_worker)
+                    ThreadPool.QueueUserWorkItem(_ => DecodeBatchQueue());
+            }
+            finally
+            {
+                if (!queued)
+                    frame.ReleaseImage();
+            }
+        }
+
+        private void DecodeBatchQueue()
+        {
+            while (!_isClosing)
+            {
+                TileFrame pending;
+                lock (_pendingFrameLock)
+                {
+                    if (_batchQueue.Count == 0)
+                    {
+                        _isDecodingBatch = false;
+                        return;
+                    }
+                    pending = _batchQueue.Dequeue();
+                    _batchQueuedBytes -= pending.PayloadBytes;
+                }
+
+                try
+                {
+                    DecodeAndDisplayBatch(pending);
+                }
+                catch (Exception ex)
+                {
+                    ReportDecodeError(pending, $"画面处理失败：{ex.Message}");
+                }
+                finally
+                {
+                    pending.Owner?.ReleaseImage();
+                }
+            }
+            lock (_pendingFrameLock)
+                _isDecodingBatch = false;
+        }
+
+        // 调用者必须持有 _pendingFrameLock。
+        private void ClearBatchQueueLocked()
+        {
+            while (_batchQueue.Count > 0)
+            {
+                var item = _batchQueue.Dequeue();
+                item.Owner?.ReleaseImage();
+            }
+            _batchQueuedBytes = 0;
+        }
+
+        private void ClearBatchQueue()
+        {
+            lock (_pendingFrameLock)
+                ClearBatchQueueLocked();
+        }
+
+        private sealed class DecodedBatchTile
+        {
+            public int X;
+            public int Y;
+            public int Width;
+            public int Height;
+            public uint Version;
+            public bool IsRepair;
+            public TileEncoding Encoding;
+            public int Offset;
+            public int TileIndex;
+            public bool KeepLossy;
+        }
+
+        private void DecodeAndDisplayBatch(TileFrame tile)
+        {
+            GetIncomingSize(out int incoming_width, out int incoming_height);
+            int target_width = incoming_width > 0 ? incoming_width : _remoteWidth;
+            int target_height = incoming_height > 0 ? incoming_height : _remoteHeight;
+            if (target_width <= 0 || target_height <= 0)
+                throw new InvalidDataException("缺少远程分辨率");
+
+            int total_bytes = 0;
+            foreach (var record in tile.BatchRecords)
+            {
+                if (record.X < 0 || record.Y < 0 || record.Width <= 0 || record.Height <= 0 ||
+                    record.X + record.Width > target_width || record.Y + record.Height > target_height)
+                    throw new InvalidDataException("分块更新超出远程分辨率");
+                if (record.DataOffset < 0 || record.DataOffset > tile.Owner.PayloadLength - record.DataLength)
+                    throw new InvalidDataException("分块数据越界");
+                total_bytes = checked(total_bytes + record.Width * record.Height * BytesPerPixel);
+                if (total_bytes > MaxBatchDecodeBytes)
+                    throw new InvalidDataException("分块批次解码数据过大");
+            }
+            if (total_bytes <= 0)
+                throw new InvalidDataException("分块批次为空");
+            if (_batchDecodedPixels == null || _batchDecodedPixels.Length < total_bytes)
+                _batchDecodedPixels = new byte[total_bytes];
+
+            var decoded = new List<DecodedBatchTile>(tile.BatchRecords.Count);
+            int cursor = 0;
+            foreach (var record in tile.BatchRecords)
+            {
+                int length = checked(record.Width * record.Height * BytesPerPixel);
+                DecodeBatchRecord(tile.Owner.Payload, record, _batchDecodedPixels, cursor);
+                decoded.Add(new DecodedBatchTile
+                {
+                    X = record.X,
+                    Y = record.Y,
+                    Width = record.Width,
+                    Height = record.Height,
+                    Version = record.Version,
+                    IsRepair = tile.BatchRepair,
+                    Encoding = record.Encoding,
+                    Offset = cursor,
+                });
+                cursor += length;
+            }
+
+            if (_isClosing || Dispatcher.HasShutdownStarted)
+                return;
+
+            if (!_hasReceivedFrame && decoded.Count > 0)
+            {
+                var first = decoded[0];
+                FrameDiagnostics.RecordEvent($"控制端首帧分块解码 {target_width}x{target_height}，" +
+                    $"批次 {tile.Owner.PayloadLength} 字节，{decoded.Count} 块，" +
+                    FrameDiagnostics.DescribePixels(_batchDecodedPixels, first.Width, first.Height, BytesPerPixel));
+            }
+
+            Dispatcher.Invoke(() => DisplayBatch(tile, decoded, target_width, target_height),
+                System.Windows.Threading.DispatcherPriority.Input);
+            if (Interlocked.Read(ref _totalDisplayed) == 1)
+                FrameDiagnostics.RecordEvent("控制端首帧已写入画布");
+        }
+
+        private static void DecodeBatchRecord(byte[] payload, TileRecordInfo record,
+            byte[] destination, int destination_offset)
+        {
+            int length = record.Width * record.Height * BytesPerPixel;
+            switch (record.Encoding)
+            {
+                case TileEncoding.SolidColor:
+                    if (record.DataLength != 3)
+                        throw new InvalidDataException("纯色分块数据长度无效");
+                    byte blue = payload[record.DataOffset];
+                    byte green = payload[record.DataOffset + 1];
+                    byte red = payload[record.DataOffset + 2];
+                    for (int i = 0; i < length; i += 3)
+                    {
+                        destination[destination_offset + i] = blue;
+                        destination[destination_offset + i + 1] = green;
+                        destination[destination_offset + i + 2] = red;
+                    }
+                    return;
+
+                case TileEncoding.RawBgr24:
+                    if (record.DataLength != length)
+                        throw new InvalidDataException("Raw 分块长度与尺寸不一致");
+                    Buffer.BlockCopy(payload, record.DataOffset, destination, destination_offset, length);
+                    return;
+
+                case TileEncoding.Png:
+                    DecodeBitmap(payload, record, destination, destination_offset, true);
+                    return;
+
+                case TileEncoding.Jpeg:
+                    DecodeBitmap(payload, record, destination, destination_offset, false);
+                    return;
+
+                default:
+                    throw new InvalidDataException("未知分块编码");
+            }
+        }
+
+        private static void DecodeBitmap(byte[] payload, TileRecordInfo record, byte[] destination,
+            int destination_offset, bool is_png)
+        {
+            using (var stream = new MemoryStream(payload, record.DataOffset, record.DataLength, false))
+            {
+                System.Windows.Media.Imaging.BitmapDecoder decoder = is_png
+                    ? (System.Windows.Media.Imaging.BitmapDecoder)new System.Windows.Media.Imaging.PngBitmapDecoder(
+                        stream, System.Windows.Media.Imaging.BitmapCreateOptions.None,
+                        System.Windows.Media.Imaging.BitmapCacheOption.None)
+                    : new System.Windows.Media.Imaging.JpegBitmapDecoder(
+                        stream, System.Windows.Media.Imaging.BitmapCreateOptions.None,
+                        System.Windows.Media.Imaging.BitmapCacheOption.None);
+                System.Windows.Media.Imaging.BitmapSource bitmap = decoder.Frames[0];
+                if (bitmap.PixelWidth != record.Width || bitmap.PixelHeight != record.Height)
+                    throw new InvalidDataException("分块图片尺寸与记录不一致");
+                if (bitmap.Format != PixelFormats.Bgr24)
+                {
+                    bitmap = new System.Windows.Media.Imaging.FormatConvertedBitmap(
+                        bitmap, PixelFormats.Bgr24, null, 0);
+                }
+                bitmap.CopyPixels(new Int32Rect(0, 0, record.Width, record.Height), destination,
+                    record.Width * BytesPerPixel, destination_offset);
+            }
+        }
+
+        private void EnsureTileTracking(int width, int height, int tile_size)
+        {
+            int columns = (width + tile_size - 1) / tile_size;
+            int rows = (height + tile_size - 1) / tile_size;
+            int count = checked(columns * rows);
+            if (_tileVersions != null && _tileColumns == columns && _tileRows == rows &&
+                _tileSize == tile_size && _tileVersions.Length == count &&
+                _fullFrameReceived != null && _fullFrameReceived.Length == count)
+                return;
+            _tileColumns = columns;
+            _tileRows = rows;
+            _tileSize = tile_size;
+            _tileVersions = new uint[count];
+            _tileLossy = new bool[count];
+            _fullFrameReceived = new bool[count];
+            _hasTileBase = false;
+            _fullFrameInProgress = false;
+            _fullFrameSequence = 0;
+            _fullFrameExpectedTiles = 0;
+            _fullFrameAppliedCount = 0;
+            Interlocked.Exchange(ref _fullFrameStartedTicks, 0);
+        }
+
+        private void DisplayBatch(TileFrame tile, List<DecodedBatchTile> decoded, int target_width,
+            int target_height)
+        {
+            if (_isClosing || tile.Version != _screenVersion)
+                return;
+            if (_remoteWidth != target_width || _remoteHeight != target_height)
+            {
+                _remoteWidth = target_width;
+                _remoteHeight = target_height;
+                _canvas = null;
+                RemoteImage.Source = null;
+                _tileVersions = null;
+                _tileLossy = null;
+                _fullFrameReceived = null;
+                _hasTileBase = false;
+                _fullFrameInProgress = false;
+                _fullFrameSequence = 0;
+                _fullFrameExpectedTiles = 0;
+                _fullFrameAppliedCount = 0;
+                Interlocked.Exchange(ref _fullFrameStartedTicks, 0);
+            }
+
+            var header = tile.BatchHeader;
+            EnsureTileTracking(target_width, target_height, header.TileSize);
+            bool is_full = header.IsFullFrameStart || header.IsFullFramePart;
+            if (header.IsFullFrameStart)
+            {
+                Array.Clear(_tileVersions, 0, _tileVersions.Length);
+                Array.Clear(_tileLossy, 0, _tileLossy.Length);
+                Array.Clear(_fullFrameReceived, 0, _fullFrameReceived.Length);
+                _fullFrameSequence = header.FrameSequence;
+                _fullFrameExpectedTiles = _tileColumns * _tileRows;
+                _fullFrameAppliedCount = 0;
+                _fullFrameInProgress = true;
+                _hasTileBase = false;
+                Interlocked.Exchange(ref _fullFrameStartedTicks,
+                    System.Diagnostics.Stopwatch.GetTimestamp());
+                Interlocked.Exchange(ref _needsFullFrame, 1);
+            }
+            else if (header.IsFullFramePart)
+            {
+                // 完整底图必须从 FullFrameStart 开始按同一帧序号连续到达；缺起始批次直接请求重发。
+                if (!_fullFrameInProgress || header.FrameSequence != _fullFrameSequence)
+                {
+                    ReportFullFrameIncomplete("完整底图缺少起始批次");
+                    return;
+                }
+            }
+            else if (!_hasTileBase || _fullFrameInProgress)
+                throw new InvalidDataException("缺少完整底图");
+
+            if (_canvas == null || _canvas.PixelWidth != target_width || _canvas.PixelHeight != target_height)
+            {
+                _canvas = new System.Windows.Media.Imaging.WriteableBitmap(
+                    target_width, target_height, 96, 96, PixelFormats.Bgr24, null);
+                RemoteImage.Source = _canvas;
+                UpdateDisplayLayout();
+            }
+
+            int applied = 0;
+            var accepted = new List<DecodedBatchTile>(decoded.Count);
+            foreach (var item in decoded)
+            {
+                if (item.X < 0 || item.Y < 0 || item.X + item.Width > target_width ||
+                    item.Y + item.Height > target_height)
+                    throw new InvalidDataException("分块更新超出远程分辨率");
+                if (item.X % header.TileSize != 0 || item.Y % header.TileSize != 0 ||
+                    item.Width > header.TileSize || item.Height > header.TileSize)
+                    throw new InvalidDataException("分块未按固定尺寸对齐");
+
+                int column = item.X / header.TileSize;
+                int row = item.Y / header.TileSize;
+                if (column < 0 || column >= _tileColumns || row < 0 || row >= _tileRows)
+                    throw new InvalidDataException("分块坐标超出分块网格");
+                int index = row * _tileColumns + column;
+                uint current_version = _tileVersions[index];
+                bool accept;
+                if (is_full)
+                    accept = true;
+                else if (item.Version > current_version)
+                    accept = true;
+                else if (item.Version == current_version && item.IsRepair && _tileLossy[index])
+                    accept = true;
+                else
+                    accept = false;
+                if (!accept)
+                    continue;
+                item.TileIndex = index;
+                item.KeepLossy = item.Encoding == TileEncoding.Jpeg && !item.IsRepair;
+                accepted.Add(item);
+                if (is_full && !_fullFrameReceived[index])
+                {
+                    _fullFrameReceived[index] = true;
+                    _fullFrameAppliedCount++;
+                }
+            }
+
+            // 同一行相邻分块合并成一次 WritePixels，避免整屏几十次 WPF 写画布调用拖慢显示和接收。
+            if (accepted.Count > 0)
+            {
+                accepted.Sort((left, right) => left.Y != right.Y
+                    ? left.Y.CompareTo(right.Y) : left.X.CompareTo(right.X));
+                int cursor = 0;
+                while (cursor < accepted.Count)
+                {
+                    var first = accepted[cursor];
+                    int group_x = first.X;
+                    int group_y = first.Y;
+                    int group_height = first.Height;
+                    int group_width = first.Width;
+                    int next = cursor + 1;
+                    while (next < accepted.Count && accepted[next].Y == group_y &&
+                           accepted[next].Height == group_height &&
+                           accepted[next].X == group_x + group_width)
+                    {
+                        group_width += accepted[next].Width;
+                        next++;
+                    }
+
+                    int stride = checked(group_width * BytesPerPixel);
+                    int total_bytes = checked(stride * group_height);
+                    if (_rowStagingPixels == null || _rowStagingPixels.Length < total_bytes)
+                        _rowStagingPixels = new byte[total_bytes];
+                    for (int k = cursor; k < next; k++)
+                    {
+                        var item = accepted[k];
+                        int tile_stride = item.Width * BytesPerPixel;
+                        int destination_x = (item.X - group_x) * BytesPerPixel;
+                        for (int row = 0; row < group_height; row++)
+                        {
+                            Buffer.BlockCopy(_batchDecodedPixels,
+                                item.Offset + row * tile_stride, _rowStagingPixels,
+                                row * stride + destination_x, tile_stride);
+                        }
+                    }
+                    _canvas.WritePixels(new Int32Rect(0, 0, group_width, group_height),
+                        _rowStagingPixels, stride, group_x, group_y);
+                    for (int k = cursor; k < next; k++)
+                    {
+                        var item = accepted[k];
+                        _tileVersions[item.TileIndex] = item.Version;
+                        _tileLossy[item.TileIndex] = item.KeepLossy;
+                    }
+                    applied += next - cursor;
+                    cursor = next;
+                }
+            }
+
+            bool full_complete = false;
+            if (is_full)
+            {
+                bool last_batch = (header.Flags & TileBatchProtocol.FlagLastBatch) != 0;
+                if (last_batch)
+                {
+                    full_complete = _fullFrameInProgress && header.FrameSequence == _fullFrameSequence &&
+                        _fullFrameExpectedTiles > 0 &&
+                        _fullFrameAppliedCount == _fullFrameExpectedTiles;
+                    _fullFrameInProgress = false;
+                    if (full_complete && tile.RecoveryGeneration == _recoveryGeneration)
+                    {
+                        lock (_pendingFrameLock)
+                        {
+                            _hasTileBase = true;
+                            _skipPatches = false;
+                            Interlocked.Exchange(ref _needsFullFrame, 0);
+                            Interlocked.Exchange(ref _hasReportedFrameError, 0);
+                            Interlocked.Exchange(ref _lastFullRequestTicks, 0);
+                        }
+                    }
+                    else
+                    {
+                        ReportFullFrameIncomplete(full_complete
+                            ? "画质切换期间完整底图已过期" : "完整底图分块不完整");
+                    }
+                }
+            }
+
+            bool should_count = !tile.BatchRepair && applied > 0 && (is_full
+                ? full_complete
+                : ((header.Flags & TileBatchProtocol.FlagLastBatch) != 0 || !header.IsFullFramePart));
+            if (applied > 0 && should_count)
+            {
+                Interlocked.Increment(ref _displayedFrameCount);
+                Interlocked.Increment(ref _totalDisplayed);
+            }
+            if (applied > 0 && !_hasReceivedFrame)
+            {
+                _hasReceivedFrame = true;
+                StatusText.Visibility = Visibility.Collapsed;
+                BottomHint.Visibility = Visibility.Collapsed;
+                ShowStatsBar();
+            }
+        }
+
         private void ReportFirstFrameError(string message)
+        {
+            ReportFrameError(message, false);
+        }
+
+        private void ReportFrameError(string message, bool force_request)
         {
             bool request;
             lock (_pendingFrameLock)
             {
                 _skipPatches = true;
                 _recoveryGeneration++;
-                request = Interlocked.Exchange(ref _needsFullFrame, 1) == 0;
+                Interlocked.Exchange(ref _needsFullFrame, 1);
+                long now = System.Diagnostics.Stopwatch.GetTimestamp();
+                long last = Interlocked.Read(ref _lastFullRequestTicks);
+                request = force_request || last == 0 ||
+                    now - last >= 250L * System.Diagnostics.Stopwatch.Frequency / 1000;
+                if (request)
+                    Interlocked.Exchange(ref _lastFullRequestTicks, now);
             }
             if (request)
                 _client?.QueueCommand(new ProtocolFrame(FrameType.RequestFullFrame, Array.Empty<byte>()));
@@ -389,11 +1401,30 @@ namespace LocalRemoteDesktop
                     return;
 
                 // 依赖失败帧的增量不能再合成到画布。
-                _pendingFrame?.Owner?.ReleaseImage();
-                _pendingFrame = null;
-                Monitor.PulseAll(_pendingFrameLock);
-                ReportFirstFrameError(message);
+                if (failed.IsBatch)
+                {
+                    ClearBatchQueueLocked();
+                }
+                else
+                {
+                    _pendingFrame?.Owner?.ReleaseImage();
+                    _pendingFrame = null;
+                    Monitor.PulseAll(_pendingFrameLock);
+                }
+                _hasTileBase = false;
+                _fullFrameInProgress = false;
+                Interlocked.Exchange(ref _fullFrameStartedTicks, 0);
+                ReportFrameError(message, true);
             }
+        }
+
+        private void ReportFullFrameIncomplete(string message)
+        {
+            ClearBatchQueue();
+            _fullFrameInProgress = false;
+            _hasTileBase = false;
+            Interlocked.Exchange(ref _fullFrameStartedTicks, 0);
+            ReportFrameError(message, true);
         }
 
         private void DecodePendingFrames()
@@ -415,7 +1446,10 @@ namespace LocalRemoteDesktop
 
                 try
                 {
-                    DecodeAndDisplay(pending);
+                    if (pending.IsBatch)
+                        DecodeAndDisplayBatch(pending);
+                    else
+                        DecodeAndDisplay(pending);
                 }
                 catch (Exception ex)
                 {
@@ -441,6 +1475,27 @@ namespace LocalRemoteDesktop
                 Count = jpeg.Length;
             }
 
+            private TileFrame(int version)
+            {
+                Version = version;
+                Jpeg = Array.Empty<byte>();
+            }
+
+            internal static TileFrame CreateBatch(int version, TileBatchHeader header,
+                List<TileRecordInfo> records, ProtocolFrame owner, int recovery_generation)
+            {
+                return new TileFrame(version)
+                {
+                    IsBatch = true,
+                    BatchHeader = header,
+                    BatchRecords = records,
+                    Owner = owner,
+                    RecoveryGeneration = recovery_generation,
+                    IsFullFrame = header.IsFullFrameStart || header.IsFullFramePart,
+                    PayloadBytes = owner == null ? 0 : owner.PayloadLength,
+                };
+            }
+
             public int Version { get; }
             public int Width { get; }
             public int Height { get; }
@@ -452,6 +1507,11 @@ namespace LocalRemoteDesktop
             internal bool IsFullFrame;
             internal int Offset;
             internal int Count;
+            internal bool IsBatch { get; private set; }
+            internal int PayloadBytes { get; private set; }
+            internal TileBatchHeader BatchHeader { get; private set; }
+            internal List<TileRecordInfo> BatchRecords { get; private set; }
+            internal bool BatchRepair => BatchHeader != null && BatchHeader.IsRepair;
         }
 
         private void DecodeAndDisplay(TileFrame tile)
@@ -563,10 +1623,13 @@ namespace LocalRemoteDesktop
             Interlocked.Increment(ref _screenVersion);
             lock (_pendingFrameLock)
             {
+                ClearBatchQueueLocked();
                 _pendingFrame?.Owner?.ReleaseImage();
                 _pendingFrame = null;
                 Monitor.PulseAll(_pendingFrameLock);
             }
+            _hasTileBase = false;
+            _fullFrameInProgress = false;
             FrameDiagnostics.RecordEvent($"控制端断开，收图 {Interlocked.Read(ref _receivedImageCount)}，" +
                 $"已显示 {Interlocked.Read(ref _totalDisplayed)}");
             if (_isClosing || Dispatcher.HasShutdownStarted)
@@ -621,11 +1684,13 @@ namespace LocalRemoteDesktop
             int h = BitConverter.ToUInt16(frame.Payload, 2);
             if (w <= 0 || h <= 0) return;
 
-            if (_isClosing || (w == _incomingWidth && h == _incomingHeight))
+            GetIncomingSize(out int old_width, out int old_height);
+            if (_isClosing || (w == old_width && h == old_height))
                 return;
 
             lock (_pendingFrameLock)
             {
+                ClearBatchQueueLocked();
                 _pendingFrame?.Owner?.ReleaseImage();
                 _pendingFrame = null;
                 Monitor.PulseAll(_pendingFrameLock);
@@ -633,8 +1698,13 @@ namespace LocalRemoteDesktop
 
             // 接收线程直接切换编号，不因 UI 忙而阻塞后续心跳。重建优先于 Render 写图。
             int version = Interlocked.Increment(ref _screenVersion);
-            _incomingWidth = w;
-            _incomingHeight = h;
+            SetIncomingSize(w, h);
+            _hasTileBase = false;
+            _fullFrameInProgress = false;
+            _fullFrameSequence = 0;
+            _fullFrameExpectedTiles = 0;
+            _fullFrameAppliedCount = 0;
+            Interlocked.Exchange(ref _fullFrameStartedTicks, 0);
             Action resize = () =>
             {
                 if (_isClosing || version != _screenVersion)
@@ -643,12 +1713,38 @@ namespace LocalRemoteDesktop
                 _remoteHeight = h;
                 _canvas = null;
                 RemoteImage.Source = null;
+                _tileVersions = null;
+                _tileLossy = null;
+                _fullFrameReceived = null;
+                _tileColumns = 0;
+                _tileRows = 0;
+                _hasTileBase = false;
+                _fullFrameInProgress = false;
+                UpdateDisplayLayout();
             };
             if (Dispatcher.CheckAccess())
                 resize();
             else
                 Dispatcher.BeginInvoke(System.Windows.Threading.DispatcherPriority.Send, resize);
             FrameDiagnostics.RecordEvent($"控制端收到分辨率 {w}x{h}");
+        }
+
+        private void SetIncomingSize(int width, int height)
+        {
+            lock (_sizeLock)
+            {
+                _incomingWidth = width;
+                _incomingHeight = height;
+            }
+        }
+
+        private void GetIncomingSize(out int width, out int height)
+        {
+            lock (_sizeLock)
+            {
+                width = _incomingWidth;
+                height = _incomingHeight;
+            }
         }
 
         private void HandleTileEnd()
@@ -673,7 +1769,8 @@ namespace LocalRemoteDesktop
 
         private void HideStatsBar(object sender, EventArgs e)
         {
-            if (_statsBarPinned || StatsBar.IsMouseOver)
+            if (_statsBarPinned || StatsBar.IsMouseOver || QualityCombo.IsDropDownOpen ||
+                DisplayScaleCombo.IsDropDownOpen)
                 return;
             _hideStatsTimer.Stop();
             StatsBar.Visibility = Visibility.Collapsed;
@@ -717,12 +1814,25 @@ namespace LocalRemoteDesktop
             {
                 lock (_pendingFrameLock)
                 {
-                    if (_isDecodingFrame)
+                    if (_isDecodingFrame || _isDecodingBatch || _batchQueue.Count > 0)
                         return;
                     _decodedPixels = null;
+                    _batchDecodedPixels = null;
+                    _rowStagingPixels = null;
                 }
                 RemoteImage.Source = null;
                 _canvas = null;
+                _tileVersions = null;
+                _tileLossy = null;
+                _fullFrameReceived = null;
+                _tileColumns = 0;
+                _tileRows = 0;
+                _hasTileBase = false;
+                _fullFrameInProgress = false;
+                _fullFrameSequence = 0;
+                _fullFrameExpectedTiles = 0;
+                _fullFrameAppliedCount = 0;
+                Interlocked.Exchange(ref _fullFrameStartedTicks, 0);
                 Interlocked.Exchange(ref _disconnectedAt, 0);
                 _statsTimer.Stop();
             }
@@ -1319,6 +2429,7 @@ namespace LocalRemoteDesktop
         protected override void OnMouseMove(MouseEventArgs e)
         {
             base.OnMouseMove(e);
+            TryAutoPanViewport(e);
             if (!_remoteLeftDown && !_remoteRightDown && StatsBar.Visibility != Visibility.Visible)
             {
                 var position = e.GetPosition(this);
@@ -1331,6 +2442,15 @@ namespace LocalRemoteDesktop
         protected override void OnMouseDown(MouseButtonEventArgs e)
         {
             base.OnMouseDown(e);
+            if (IsWithinScrollBar(e.OriginalSource))
+                return;
+            if (e.ChangedButton == MouseButton.Left && e.ClickCount == 2 && !IsFitMode() &&
+                !StatsBar.IsMouseOver)
+            {
+                e.Handled = true;
+                ApplyDisplayScaleKey("fit", true);
+                return;
+            }
             if (!_isConnected || StatsBar.IsMouseOver ||
                 (e.ChangedButton != MouseButton.Left && e.ChangedButton != MouseButton.Right))
                 return;
@@ -1385,11 +2505,40 @@ namespace LocalRemoteDesktop
                 RemoteImage.ReleaseMouseCapture();
         }
 
-        protected override void OnMouseWheel(MouseWheelEventArgs e)
+        protected override void OnPreviewMouseWheel(MouseWheelEventArgs e)
         {
-            base.OnMouseWheel(e);
+            base.OnPreviewMouseWheel(e);
+            if ((Keyboard.Modifiers & ModifierKeys.Control) != 0)
+            {
+                e.Handled = true;
+                AdjustZoomByWheel(e.Delta);
+                return;
+            }
+            if (IsWithinScrollBar(e.OriginalSource))
+                return;
+            if ((Keyboard.Modifiers & ModifierKeys.Shift) != 0 && !IsFitMode())
+            {
+                e.Handled = true;
+                ScrollViewportByWheel(e.Delta);
+                return;
+            }
+            // 1:1/缩放时 ScrollViewer 会截走普通滚轮；默认仍把滚轮转发给远程应用，
+            // 本地平移用 Shift+滚轮、滚动条或鼠标靠近边缘自动平移。
             if (TrySendPointer(e))
+            {
                 _client.QueueCommand(ProtocolFrame.CreateMouseWheel(e.Delta));
+                e.Handled = true;
+            }
+        }
+
+        private void ScrollViewportByWheel(int delta)
+        {
+            if (delta == 0)
+                return;
+            double step = -delta / 120.0 * 60.0;
+            double offset = Math.Max(0, Math.Min(Viewport.ScrollableHeight,
+                Viewport.VerticalOffset + step));
+            Viewport.ScrollToVerticalOffset(offset);
         }
 
         #endregion
@@ -1563,10 +2712,18 @@ namespace LocalRemoteDesktop
             StopSessionWorkers();
             lock (_pendingFrameLock)
             {
+                ClearBatchQueueLocked();
                 _pendingFrame?.Owner?.ReleaseImage();
                 _pendingFrame = null;
                 Monitor.PulseAll(_pendingFrameLock);
             }
+            _tileVersions = null;
+            _tileLossy = null;
+            _fullFrameReceived = null;
+            _rowStagingPixels = null;
+            _hasTileBase = false;
+            _fullFrameInProgress = false;
+            Interlocked.Exchange(ref _fullFrameStartedTicks, 0);
 
             _statsTimer?.Stop();
             if (_statsTimer != null)

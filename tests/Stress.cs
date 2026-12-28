@@ -1,4 +1,5 @@
 using System;
+using System.Collections.Generic;
 using System.Diagnostics;
 using System.IO;
 using System.Reflection;
@@ -101,6 +102,78 @@ internal static partial class SessionTests
         finally
         {
             stream.Dispose();
+            window.Close();
+        }
+    }
+
+    // 新分块协议的持续解码/写画布压力测试，不采集真实桌面。
+    private static void TestTileStream(int seconds)
+    {
+        if (seconds <= 0)
+            return;
+        var window = new ClientWindow("127.0.0.1", 8932);
+        try
+        {
+            Call(window, "HandleScreenInfo", new ProtocolFrame(FrameType.ScreenInfo,
+                new byte[] { 0, 2, 0, 2 }));
+            PumpClient(window, 30);
+            byte[] raw = BuildPatternBgr(128, 128, 21);
+            var initial = new List<TestTile>();
+            for (int row = 0; row < 4; row++)
+            {
+                for (int col = 0; col < 4; col++)
+                {
+                    initial.Add(new TestTile
+                    {
+                        X = col * 128, Y = row * 128, Width = 128, Height = 128,
+                        Encoding = TileEncoding.RawBgr24, Version = 1, Data = raw,
+                    });
+                }
+            }
+            for (int batch = 0; batch < 4; batch++)
+            {
+                var tiles = initial.GetRange(batch * 4, 4);
+                byte flags = (byte)((batch == 0 ? 1 : 0) | 2 | (batch == 3 ? 8 : 0));
+                SendTileBatchOnBackground(window, BuildTileBatch(flags, 128, 1, tiles));
+            }
+            WaitClient(window, () => (long)Field(window, "_totalDisplayed").GetValue(window) == 1,
+                3000, "tile stress initial frame");
+            WaitClientIdle(window);
+            GC.Collect();
+            GC.WaitForPendingFinalizers();
+            GC.Collect();
+            Snapshot("TileStream initial");
+            int initial_gen2 = GC.CollectionCount(2);
+            var watch = Stopwatch.StartNew();
+            int frames = 0;
+            while (watch.Elapsed.TotalSeconds < seconds)
+            {
+                uint version = (uint)(frames + 2);
+                var tiles = new List<TestTile>();
+                for (int i = 0; i < 4; i++)
+                {
+                    int index = (frames * 4 + i) % 16;
+                    tiles.Add(new TestTile
+                    {
+                        X = (index % 4) * 128, Y = (index / 4) * 128, Width = 128, Height = 128,
+                        Encoding = TileEncoding.RawBgr24, Version = version, Data = raw,
+                    });
+                }
+                SendTileBatchOnBackground(window, BuildTileBatch(8, 128, (uint)(frames + 2), tiles));
+                frames++;
+                if (frames % 100 == 0)
+                    Snapshot("TileStream frames=" + frames);
+            }
+            WaitClientIdle(window);
+            Snapshot("TileStream end frames=" + frames);
+            Check((long)Field(window, "_totalDisplayed").GetValue(window) == 1 + frames,
+                "tile stress frame count");
+            Console.WriteLine("PASS tile stream seconds={0:F2} frames={1} fps={2:F1} Gen2 delta={3}",
+                watch.Elapsed.TotalSeconds, frames, frames / watch.Elapsed.TotalSeconds,
+                GC.CollectionCount(2) - initial_gen2);
+        }
+        finally
+        {
             window.Close();
         }
     }

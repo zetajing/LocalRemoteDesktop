@@ -4,22 +4,32 @@ using System.Drawing;
 using System.Drawing.Imaging;
 using System.IO;
 using System.Runtime.InteropServices;
+using LocalRemoteDesktop.Models;
 
 namespace LocalRemoteDesktop.Capture
 {
     /// <summary>
-    /// DXGI 采集变化区域并编码 JPEG，初始化或连续采集失败时回退 GDI。
+    /// DXGI 采集、变化检测与画面编码。旧版会话继续走单块 JPEG 兼容路径；
+    /// 新版会话按 128x128 固定分块，纯色/文字细线优先无损，动态区域 JPEG，
+    /// 并在区域静止后按固定容量状态数组调度无损补图。
     /// </summary>
     public class ScreenCapture : IDisposable
     {
-        public const int TileSize = 128; // 保持兼容性（不再实际使用）
-
+        public const int TileSize = 128;
         public const int DefaultJpegQuality = 85;
+        public const int DefaultHighJpegQuality = 95;
+        public const int DefaultStaticRefreshMilliseconds = 300;
+        public const int DefaultTargetFps = 60;
         private const int MinJpegQuality = 10;
         private const int MaxJpegQuality = 100;
+        private const int MaxStaticRefreshMilliseconds = 5000;
 
         private int _monitorIndex;
         private int _jpegQuality;
+        private int _highJpegQuality = DefaultHighJpegQuality;
+        private int _staticRefreshMilliseconds = DefaultStaticRefreshMilliseconds;
+        private int _qualityGeneration = 1;
+        private CaptureQualityConfig _qualityConfig = new CaptureQualityConfig();
         private int _captureErrors;
         private const int MaxCaptureErrors = 3;
         private const int GdiFrameIntervalMs = 67; // GDI 最多约 15 帧/秒
@@ -33,11 +43,241 @@ namespace LocalRemoteDesktop.Capture
         private DateTime _nextDxgiRetryUtc = DateTime.MinValue;
         private static readonly TimeSpan DxgiRetryDelay = TimeSpan.FromSeconds(5);
 
+        private ImageCodecInfo _jpegEncoder;
+        private EncoderParameters _encoderParams;
+        private readonly TileEncoder _tileEncoder;
+
+        // 最近一次成功采集的整屏 BGRA 像素。静止修复直接读取它，不再重新截屏。
+        private byte[] _latestPixels;
+        private int _latestWidth;
+        private int _latestHeight;
+        private byte[] _gdiPixels;
+
+        // 固定容量分块状态，按分辨率创建一次，不在每帧或每块上分配对象。
+        private int _tileColumns;
+        private int _tileRows;
+        private int _tilePixelWidth;
+        private int _tilePixelHeight;
+        private uint[] _tileVersions;
+        private long[] _tileLastChangedTicks;
+        private bool[] _tileNeedsLosslessRefresh;
+        private TileEncoding[] _tileLastEncoding;
+        private bool[] _tileIsQueued;
+        private ulong[] _tileHashes;
+        private bool[] _tileChangedMask;
+        private bool _tileBaseValid;
+        private int _repairScanCursor;
+        private bool _observedJpeg444Fallback;
+        private bool _qualityStateChanged;
+
         /// <summary>分辨率是否在上次捕获后改变</summary>
         public bool SizeChanged { get; private set; }
 
         /// <summary>重置尺寸变化标记</summary>
         public void ResetSizeChanged() => SizeChanged = false;
+
+        /// <summary>当前 JPEG 质量（旧版/兼容路径，10-100）</summary>
+        public int JpegQuality => _jpegQuality;
+
+        /// <summary>当前画质代数；切换画质或新会话时递增，用于丢弃旧模式采集结果。</summary>
+        internal int QualityGeneration
+        {
+            get
+            {
+                lock (_captureLock)
+                    return _qualityGeneration;
+            }
+        }
+
+        /// <summary>一个分块的编码结果，数据位于整帧输出缓冲的 DataOffset 处。</summary>
+        public class TileInfo
+        {
+            public int X { get; set; }
+            public int Y { get; set; }
+            public int Width { get; set; }
+            public int Height { get; set; }
+            public byte[] JpegData { get; set; }
+            internal int JpegLength { get; set; }
+            internal int DataOffset { get; set; }
+            public TileEncoding Encoding { get; set; } = TileEncoding.Jpeg;
+            public uint TileVersion { get; set; }
+            public bool IsRepair { get; set; }
+            internal bool IsLossy { get; set; }
+            internal bool Actual444 { get; set; }
+        }
+
+        /// <summary>一次采集的结果；分块、旧版 JPEG 或静止修复都使用同一结构。</summary>
+        internal sealed class CaptureFrame
+        {
+            internal List<TileInfo> Tiles { get; } = new List<TileInfo>();
+            internal int Width { get; set; }
+            internal int Height { get; set; }
+            internal bool SkippedPointerUpdate { get; set; }
+            internal bool IsFullFrame { get; set; }
+            internal bool UsesTileProtocol { get; set; }
+            internal bool IsRepair { get; set; }
+            internal int QualityGeneration { get; set; }
+        }
+
+        public ScreenCapture(int jpegQuality = DefaultJpegQuality, int monitorIndex = 0)
+        {
+            _monitorIndex = monitorIndex;
+            _jpegQuality = ClampQuality(jpegQuality);
+
+            // 旧版路径继续缓存 GDI+ 编码器，保证老控制端兼容与原生库缺失时的回退。
+            _jpegEncoder = Array.Find(ImageCodecInfo.GetImageEncoders(),
+                e => e.FormatID == ImageFormat.Jpeg.Guid);
+            _encoderParams = new EncoderParameters(1);
+            _encoderParams.Param[0] = new EncoderParameter(Encoder.Quality, (long)_jpegQuality);
+
+            _tileEncoder = new TileEncoder(new ImageEncoder());
+            _qualityConfig = new CaptureQualityConfig
+            {
+                UseTileProtocol = false,
+                Mode = ImageQualityMode.Smooth,
+                JpegQuality = _jpegQuality,
+                HighJpegQuality = _highJpegQuality,
+                StaticRefreshMilliseconds = _staticRefreshMilliseconds,
+                TileSize = ScreenCapture.TileSize,
+                TargetFps = DefaultTargetFps,
+                Generation = _qualityGeneration,
+            };
+        }
+
+        private static int ClampQuality(int quality)
+            => Math.Max(MinJpegQuality, Math.Min(MaxJpegQuality, quality));
+
+        /// <summary>
+        /// 新会话默认先按旧版协议出图，只有收到新控制端画质请求后才切换到分块协议，
+        /// 这样旧控制端不会收到无法识别的帧类型。
+        /// </summary>
+        internal QualityStateInfo ConfigureLegacySession()
+        {
+            lock (_captureLock)
+            {
+                _qualityConfig = new CaptureQualityConfig
+                {
+                    UseTileProtocol = false,
+                    Mode = ImageQualityMode.Smooth,
+                    JpegQuality = _jpegQuality,
+                    HighJpegQuality = _highJpegQuality,
+                    StaticRefreshMilliseconds = _staticRefreshMilliseconds,
+                    TileSize = ScreenCapture.TileSize,
+                    TargetFps = DefaultTargetFps,
+                    Generation = ++_qualityGeneration,
+                };
+                ResetTileStateLocked();
+                _observedJpeg444Fallback = false;
+                _qualityStateChanged = false;
+                RequestFullFrameLocked();
+                return BuildEffectiveQualityLocked();
+            }
+        }
+
+        /// <summary>切换本会话画质。重置分块版本并要求下一帧发送完整底图。</summary>
+        internal QualityStateInfo ConfigureTileSession(ImageQualityMode mode, int jpeg_quality,
+            int high_jpeg_quality, int static_refresh_milliseconds)
+        {
+            lock (_captureLock)
+            {
+                _highJpegQuality = ClampQuality(high_jpeg_quality);
+                _staticRefreshMilliseconds = Math.Max(0,
+                    Math.Min(MaxStaticRefreshMilliseconds, static_refresh_milliseconds));
+                _qualityConfig = new CaptureQualityConfig
+                {
+                    UseTileProtocol = true,
+                    Mode = mode,
+                    JpegQuality = mode == ImageQualityMode.Lossless ? 0 : ClampQuality(jpeg_quality),
+                    HighJpegQuality = _highJpegQuality,
+                    StaticRefreshMilliseconds = _staticRefreshMilliseconds,
+                    TileSize = ScreenCapture.TileSize,
+                    TargetFps = DefaultTargetFps,
+                    Generation = ++_qualityGeneration,
+                };
+                ResetTileStateLocked();
+                _observedJpeg444Fallback = false;
+                _qualityStateChanged = false;
+                RequestFullFrameLocked();
+                return BuildEffectiveQualityLocked();
+            }
+        }
+
+        private QualityStateInfo BuildEffectiveQualityLocked()
+        {
+            var config = _qualityConfig;
+            var info = new QualityStateInfo
+            {
+                Mode = config.Mode,
+                JpegQuality = config.Mode == ImageQualityMode.Lossless ? 0 : config.JpegQuality,
+                TileSize = config.TileSize,
+                StaticRefreshMilliseconds = config.StaticRefreshMilliseconds,
+                TargetFps = config.TargetFps,
+                Flags = QualityStateInfo.FeaturesAll,
+            };
+
+            if (!config.UseTileProtocol)
+            {
+                info.Mode = ImageQualityMode.Smooth;
+                info.JpegQuality = config.JpegQuality;
+                info.Chroma = QualityStateInfo.Chroma420;
+                info.EncoderType = QualityStateInfo.EncoderGdiFallback;
+                info.Flags = 0;
+                info.Description = $"旧版兼容 JPEG 4:2:0 Q{config.JpegQuality}";
+                return info;
+            }
+
+            if (config.Mode == ImageQualityMode.Lossless)
+            {
+                info.Chroma = QualityStateInfo.ChromaLossless;
+                info.EncoderType = QualityStateInfo.EncoderLossless;
+                info.Flags = QualityStateInfo.FeatureSolid | QualityStateInfo.FeatureRaw |
+                    QualityStateInfo.FeaturePng | QualityStateInfo.FeatureTileProtocol;
+                info.Description = "无损分块（Solid/Raw/PNG）";
+                return info;
+            }
+
+            bool can_444 = _tileEncoder.ImageEncoder.IsJpeg444Supported && !_observedJpeg444Fallback;
+            bool is_wic = _tileEncoder.ImageEncoder.IsWicAvailable;
+            info.EncoderType = is_wic ? QualityStateInfo.EncoderWic : QualityStateInfo.EncoderGdiFallback;
+            if (config.Mode == ImageQualityMode.HighDefinition && can_444)
+            {
+                info.Chroma = QualityStateInfo.Chroma444;
+                info.Description = $"{(is_wic ? "WIC" : "GDI+")} JPEG 4:4:4 Q{config.JpegQuality}";
+            }
+            else
+            {
+                info.Chroma = QualityStateInfo.Chroma420;
+                string fallback = config.Mode == ImageQualityMode.HighDefinition ? "（4:4:4 回退）" : string.Empty;
+                info.Description = $"{(is_wic ? "WIC" : "GDI+")} JPEG 4:2:0 Q{config.JpegQuality}{fallback}";
+            }
+            if (config.Mode == ImageQualityMode.Smooth)
+            {
+                string repair_chroma = can_444 ? "4:4:4" : "4:2:0";
+                info.Description += $"，静止后 {repair_chroma} Q{config.HighJpegQuality} 补图";
+            }
+            else
+                info.Description += "，静止后无损修复";
+            return info;
+        }
+
+        /// <summary>读取当前实际生效画质，供运行期编码器回退时补发 QualityState。</summary>
+        internal QualityStateInfo GetEffectiveQuality()
+        {
+            lock (_captureLock)
+                return BuildEffectiveQualityLocked();
+        }
+
+        /// <summary>返回并清除“实际编码回退导致画质状态变化”标记。</summary>
+        internal bool ConsumeQualityChanged()
+        {
+            lock (_captureLock)
+            {
+                if (!_qualityStateChanged)
+                    return false;
+                _qualityStateChanged = false;
+                return true;
+            }
+        }
 
         /// <summary>
         /// 让下一次捕获必定产出完整画面。
@@ -47,48 +287,34 @@ namespace LocalRemoteDesktop.Capture
         public void RequestFullFrame()
         {
             lock (_captureLock)
-            {
-                _firstFrame = true;
-                SizeChanged = true;
-            }
+                RequestFullFrameLocked();
         }
 
-        private ImageCodecInfo _jpegEncoder;
-        private EncoderParameters _encoderParams;
-
-        public class TileInfo
+        private void RequestFullFrameLocked()
         {
-            public int X { get; set; }
-            public int Y { get; set; }
-            public int Width { get; set; }
-            public int Height { get; set; }
-            public byte[] JpegData { get; set; }
-            internal int JpegLength { get; set; }
+            _firstFrame = true;
+            SizeChanged = true;
+            _tileBaseValid = false;
+            _repairScanCursor = 0;
+            ClearRepairFlagsLocked();
         }
 
-        public ScreenCapture(int jpegQuality = DefaultJpegQuality, int monitorIndex = 0)
+        private void ClearRepairFlagsLocked()
         {
-            _monitorIndex = monitorIndex;
-            _jpegQuality = Math.Max(MinJpegQuality, Math.Min(MaxJpegQuality, jpegQuality));
-
-            // 缓存 JPEG 编码器
-            _jpegEncoder = Array.Find(ImageCodecInfo.GetImageEncoders(),
-                e => e.FormatID == ImageFormat.Jpeg.Guid);
-            _encoderParams = new EncoderParameters(1);
-            _encoderParams.Param[0] = new EncoderParameter(Encoder.Quality, (long)_jpegQuality);
+            if (_tileNeedsLosslessRefresh == null)
+                return;
+            Array.Clear(_tileNeedsLosslessRefresh, 0, _tileNeedsLosslessRefresh.Length);
+            Array.Clear(_tileIsQueued, 0, _tileIsQueued.Length);
         }
 
-        /// <summary>当前 JPEG 质量（10-100）</summary>
-        public int JpegQuality => _jpegQuality;
-
-        /// <summary>
-        /// 运行时修改 JPEG 质量。编码器参数是复用的，改完立即对下一帧生效。
-        /// </summary>
+        /// <summary>运行时修改旧版/兼容 JPEG 质量，下一帧生效。</summary>
         public void SetJpegQuality(int quality)
         {
-            var clamped = Math.Max(MinJpegQuality, Math.Min(MaxJpegQuality, quality));
+            var clamped = ClampQuality(quality);
             lock (_captureLock)
             {
+                if (_disposed || _encoderParams == null)
+                    return;
                 if (_jpegQuality == clamped)
                     return;
 
@@ -96,6 +322,8 @@ namespace LocalRemoteDesktop.Capture
                 var previous = _encoderParams.Param[0];
                 _encoderParams.Param[0] = replacement;
                 _jpegQuality = clamped;
+                if (!_qualityConfig.UseTileProtocol)
+                    _qualityConfig.JpegQuality = clamped;
                 previous.Dispose();
             }
         }
@@ -109,7 +337,7 @@ namespace LocalRemoteDesktop.Capture
             lock (_captureLock)
             {
                 _monitorIndex = index;
-                ReleaseCaptureResources();
+                ReleaseCaptureResourcesLocked();
             }
         }
 
@@ -118,56 +346,147 @@ namespace LocalRemoteDesktop.Capture
         {
             lock (_captureLock)
             {
-                ReleaseCaptureResources();
+                ReleaseCaptureResourcesLocked();
+                ReleaseTileArraysLocked();
+                _gdiPixels = null;
             }
         }
 
-        private void ReleaseCaptureResources()
+        private void ReleaseCaptureResourcesLocked()
         {
             _captureErrors = 0;
             _dxgiCapture?.Dispose();
             _dxgiCapture = null;
             _firstFrame = true;
             _nextDxgiRetryUtc = DateTime.MinValue;
+            _latestPixels = null;
+            _latestWidth = 0;
+            _latestHeight = 0;
+            ResetTileStateLocked();
+        }
+
+        private void ResetTileStateLocked()
+        {
+            _tileBaseValid = false;
+            _repairScanCursor = 0;
+            if (_tileVersions != null)
+                Array.Clear(_tileVersions, 0, _tileVersions.Length);
+            if (_tileLastChangedTicks != null)
+                Array.Clear(_tileLastChangedTicks, 0, _tileLastChangedTicks.Length);
+            ClearRepairFlagsLocked();
+            if (_tileLastEncoding != null)
+                Array.Clear(_tileLastEncoding, 0, _tileLastEncoding.Length);
+            if (_tileHashes != null)
+                Array.Clear(_tileHashes, 0, _tileHashes.Length);
+            if (_tileChangedMask != null)
+                Array.Clear(_tileChangedMask, 0, _tileChangedMask.Length);
+        }
+
+        private void ReleaseTileArraysLocked()
+        {
+            _tileColumns = 0;
+            _tileRows = 0;
+            _tilePixelWidth = 0;
+            _tilePixelHeight = 0;
+            _tileVersions = null;
+            _tileLastChangedTicks = null;
+            _tileNeedsLosslessRefresh = null;
+            _tileLastEncoding = null;
+            _tileIsQueued = null;
+            _tileHashes = null;
+            _tileChangedMask = null;
+            _tileBaseValid = false;
+        }
+
+        private void EnsureTileStateLocked(int width, int height, int tile_size)
+        {
+            int columns = (width + tile_size - 1) / tile_size;
+            int rows = (height + tile_size - 1) / tile_size;
+            if (_tileVersions != null && _tileColumns == columns && _tileRows == rows &&
+                _tilePixelWidth == width && _tilePixelHeight == height)
+                return;
+
+            _tileColumns = columns;
+            _tileRows = rows;
+            _tilePixelWidth = width;
+            _tilePixelHeight = height;
+            int count = checked(columns * rows);
+            _tileVersions = new uint[count];
+            _tileLastChangedTicks = new long[count];
+            _tileNeedsLosslessRefresh = new bool[count];
+            _tileLastEncoding = new TileEncoding[count];
+            _tileIsQueued = new bool[count];
+            _tileHashes = new ulong[count];
+            _tileChangedMask = new bool[count];
+            _tileBaseValid = false;
+            _repairScanCursor = 0;
         }
 
         /// <summary>获取当前捕获的显示器索引</summary>
         public int GetMonitorIndex() => _monitorIndex;
 
         /// <summary>
-        /// 捕获屏幕变化并返回变化的 Tile 列表。
-        /// 使用 DXGI 变化区域，无可用元数据时编码整屏。
+        /// 公开接口保留旧行为：返回变化的 Tile 列表，首个 Tile 持有精确长度的 JPEG。
+        /// 主流程使用 CaptureChangedFrame 以复用整帧输出缓冲。
         /// </summary>
         public List<TileInfo> CaptureChangedTiles()
         {
-            // 公开接口仍交给调用者独占的精确长度数组。
             using (var output = new MemoryStream())
             {
-                var tiles = CaptureChangedTiles(output, out _, out _, out _);
-                if (tiles.Count != 0)
-                    tiles[0].JpegData = output.ToArray();
-                return tiles;
+                var frame = CaptureChangedFrame(output);
+                if (frame.Tiles.Count != 0)
+                {
+                    if (!frame.UsesTileProtocol)
+                    {
+                        frame.Tiles[0].JpegData = output.ToArray();
+                    }
+                    else
+                    {
+                        // 公开接口返回的字节数组必须独立于临时流，分块模式也复制精确切片。
+                        foreach (var tile in frame.Tiles)
+                        {
+                            var copy = new byte[tile.JpegLength];
+                            Buffer.BlockCopy(output.GetBuffer(), tile.DataOffset, copy, 0, tile.JpegLength);
+                            tile.JpegData = copy;
+                            tile.DataOffset = 0;
+                        }
+                    }
+                }
+                return frame.Tiles;
             }
         }
 
-        // 返回本次实际采集的尺寸，避免切屏后取到另一个显示器的分辨率。
+        // 旧调用签名保留给测试/兼容调用；新流程使用 CaptureChangedFrame。
         internal List<TileInfo> CaptureChangedTiles(MemoryStream output, out int width, out int height,
             out bool skippedPointerUpdate)
         {
-            skippedPointerUpdate = false;
-            width = 0;
-            height = 0;
-            var result = new List<TileInfo>();
+            var frame = CaptureChangedFrame(output);
+            width = frame.Width;
+            height = frame.Height;
+            skippedPointerUpdate = frame.SkippedPointerUpdate;
+            return frame.Tiles;
+        }
+
+        /// <summary>捕获下一批变化画面。返回空列表表示静止或本次无法取得画面。</summary>
+        internal CaptureFrame CaptureChangedFrame(MemoryStream output)
+        {
+            var result = new CaptureFrame();
             lock (_captureLock)
             {
-                if (_disposed) return result;
+                if (_disposed)
+                    return result;
                 output.SetLength(0);
+                output.Position = 0;
+                var config = _qualityConfig.Clone();
+                result.UsesTileProtocol = config.UseTileProtocol;
+                result.QualityGeneration = config.Generation;
+
                 // 1. 延迟初始化 DXGI
                 if (_dxgiCapture == null || !_dxgiCapture.Initialized)
                 {
                     DateTime now = DateTime.UtcNow;
                     if (now < _nextDxgiRetryUtc)
-                        return FallbackCapture(output, out width, out height);
+                        return FallbackCaptureFrame(output, config);
 
                     _dxgiCapture?.Dispose();
                     _dxgiCapture = new DXGICapture();
@@ -178,27 +497,29 @@ namespace LocalRemoteDesktop.Capture
                         _dxgiCapture.Dispose();
                         _dxgiCapture = null;
                         _nextDxgiRetryUtc = now.Add(DxgiRetryDelay);
-                        return FallbackCapture(output, out width, out height);
+                        return FallbackCaptureFrame(output, config);
                     }
 
                     _nextDxgiRetryUtc = DateTime.MinValue;
                 }
 
-                // 2. 捕获帧。dirtyRect 是本帧的变化区域；空表示无法判断，按整屏处理。
+                // 2. 捕获帧。dirtyRect 是本帧变化区域包围盒；空表示无法判断，按整屏处理。
                 bool acquired = _dxgiCapture.TryAcquireNextFrame(_firstFrame,
                     out byte[] pixels, out bool sizeChanged, out SharpDX.Mathematics.Interop.RawRectangle dirtyRect);
                 Utils.FrameDiagnostics.ReportResourcesIfDue(_dxgiCapture);
                 if (!acquired)
                 {
-                    skippedPointerUpdate = _dxgiCapture.SkippedPointerUpdate;
+                    result.SkippedPointerUpdate = _dxgiCapture.SkippedPointerUpdate;
                     // 普通静止超时不触发重建。真正失败后重新取整屏，避免漏掉变化区域。
                     if (_dxgiCapture.CaptureFailed)
                     {
                         _firstFrame = true;
+                        _tileBaseValid = false;
                         if (++_captureErrors >= MaxCaptureErrors)
                         {
                             _dxgiCapture.Dispose();
                             _dxgiCapture = null;
+                            _latestPixels = null;
                             _captureErrors = 0;
                             _nextDxgiRetryUtc = DateTime.UtcNow.Add(DxgiRetryDelay);
                             Utils.FrameDiagnostics.SetCaptureMode("GDI");
@@ -206,21 +527,20 @@ namespace LocalRemoteDesktop.Capture
                         }
                     }
                     // 静止桌面重连时 DXGI 可能只返回超时，用一次实时截图补齐底图。
-                    return _firstFrame ? FallbackCapture(output, out width, out height) : result;
+                    return _firstFrame ? FallbackCaptureFrame(output, config) : result;
                 }
 
                 try
                 {
                     _captureErrors = 0;
-                    width = _dxgiCapture.Width;
-                    height = _dxgiCapture.Height;
-
+                    int width = _dxgiCapture.Width;
+                    int height = _dxgiCapture.Height;
+                    result.Width = width;
+                    result.Height = height;
                     if (width <= 0 || height <= 0)
                         return result;
 
-                    // DXGI 已经用脏矩形判定了变化范围，不需要再做全屏像素采样。
-                    // 首帧、分辨率变化、脏矩形不可用（空）三种情况按全帧编码。
-                    var isFullFrame = _firstFrame || sizeChanged ||
+                    bool is_full = _firstFrame || sizeChanged ||
                         dirtyRect.Right <= dirtyRect.Left || dirtyRect.Bottom <= dirtyRect.Top;
 
                     if (sizeChanged || _firstFrame)
@@ -230,38 +550,331 @@ namespace LocalRemoteDesktop.Capture
                             Utils.FrameDiagnostics.DescribePixels(pixels, width, height));
                     }
 
-                    if (isFullFrame)
+                    _latestPixels = pixels;
+                    _latestWidth = width;
+                    _latestHeight = height;
+
+                    if (!config.UseTileProtocol)
                     {
-                        dirtyRect = new SharpDX.Mathematics.Interop.RawRectangle
+                        if (is_full)
                         {
-                            Right = width,
-                            Bottom = height
-                        };
+                            dirtyRect = new SharpDX.Mathematics.Interop.RawRectangle
+                            {
+                                Right = width,
+                                Bottom = height
+                            };
+                        }
+                        EncodeJpeg(output, pixels, width, height, dirtyRect);
+                        result.Tiles.Add(new TileInfo
+                        {
+                            X = dirtyRect.Left,
+                            Y = dirtyRect.Top,
+                            Width = dirtyRect.Right - dirtyRect.Left,
+                            Height = dirtyRect.Bottom - dirtyRect.Top,
+                            JpegData = output.GetBuffer(),
+                            JpegLength = (int)output.Length,
+                            DataOffset = 0,
+                            Encoding = TileEncoding.Jpeg,
+                        });
+                        result.IsFullFrame = is_full;
+                        _firstFrame = false;
+                        return result;
                     }
 
-                    EncodeJpeg(output, pixels, width, height, dirtyRect);
-                    result.Add(new TileInfo
+                    EnsureTileStateLocked(width, height, config.TileSize);
+                    if (is_full)
                     {
-                        X = dirtyRect.Left,
-                        Y = dirtyRect.Top,
-                        Width = dirtyRect.Right - dirtyRect.Left,
-                        Height = dirtyRect.Bottom - dirtyRect.Top,
-                        JpegData = output.GetBuffer(),
-                        JpegLength = (int)output.Length
-                    });
-                    _firstFrame = false;
+                        EncodeTiledFullFrameLocked(output, pixels, width, height, config, result,
+                            update_hashes: true);
+                        return result;
+                    }
+
+                    if (!_tileBaseValid)
+                    {
+                        // 没有完整底图时不能只发局部，按整屏补齐。
+                        EncodeTiledFullFrameLocked(output, pixels, width, height, config, result,
+                            update_hashes: true);
+                        return result;
+                    }
+
+                    MarkChangedTilesLocked(width, height, config.TileSize, dirtyRect);
+                    EncodeChangedTilesLocked(output, pixels, width, height, config, result,
+                        update_hashes: true);
+                    return result;
                 }
                 finally
                 {
-                    _dxgiCapture.ReleaseFrame();
+                    _dxgiCapture?.ReleaseFrame();
                 }
             }
+        }
 
-            return result;
+        private void MarkChangedTilesLocked(int width, int height, int tile_size,
+            SharpDX.Mathematics.Interop.RawRectangle dirty_rect)
+        {
+            int count = _tileColumns * _tileRows;
+            Array.Clear(_tileChangedMask, 0, count);
+            int region_count = _dxgiCapture.DirtyRegionCount;
+            var regions = _dxgiCapture.DirtyRegions;
+            if (region_count > 0)
+            {
+                for (int i = 0; i < region_count; i++)
+                    MarkTileRectLocked(regions[i], width, height, tile_size);
+                return;
+            }
+
+            // 个别驱动只返回包围盒，没有逐矩形元数据；退化为按包围盒覆盖分块。
+            MarkTileRectLocked(dirty_rect, width, height, tile_size);
+        }
+
+        private void MarkTileRectLocked(SharpDX.Mathematics.Interop.RawRectangle rect, int width,
+            int height, int tile_size)
+        {
+            int left = Math.Max(0, Math.Min(width, rect.Left));
+            int top = Math.Max(0, Math.Min(height, rect.Top));
+            int right = Math.Max(0, Math.Min(width, rect.Right));
+            int bottom = Math.Max(0, Math.Min(height, rect.Bottom));
+            if (right <= left || bottom <= top)
+                return;
+            int column_start = left / tile_size;
+            int column_end = (right - 1) / tile_size;
+            int row_start = top / tile_size;
+            int row_end = (bottom - 1) / tile_size;
+            for (int row = row_start; row <= row_end; row++)
+            {
+                int row_offset = row * _tileColumns;
+                for (int column = column_start; column <= column_end; column++)
+                    _tileChangedMask[row_offset + column] = true;
+            }
+        }
+
+        private void EncodeTiledFullFrameLocked(MemoryStream output, byte[] pixels, int width, int height,
+            CaptureQualityConfig config, CaptureFrame result, bool update_hashes)
+        {
+            int count = _tileColumns * _tileRows;
+            long now = System.Diagnostics.Stopwatch.GetTimestamp();
+            for (int index = 0; index < count; index++)
+            {
+                int x, y, tile_width, tile_height;
+                GetTileBounds(index, config.TileSize, out x, out y, out tile_width, out tile_height);
+                uint version = ++_tileVersions[index];
+                _tileLastChangedTicks[index] = now;
+                _tileIsQueued[index] = false;
+                if (update_hashes)
+                    _tileHashes[index] = ComputeTileHash(pixels, width, x, y, tile_width, tile_height);
+
+                var tile = EncodeTileLocked(output, pixels, width, x, y, tile_width, tile_height,
+                    config, false, version, out bool is_lossy);
+                _tileLastEncoding[index] = tile.Encoding;
+                _tileNeedsLosslessRefresh[index] = is_lossy && config.Mode != ImageQualityMode.Lossless;
+                result.Tiles.Add(tile);
+            }
+            result.IsFullFrame = true;
+            _tileBaseValid = true;
+            _firstFrame = false;
+            _repairScanCursor = 0;
+        }
+
+        private void EncodeChangedTilesLocked(MemoryStream output, byte[] pixels, int width, int height,
+            CaptureQualityConfig config, CaptureFrame result, bool update_hashes)
+        {
+            int count = _tileColumns * _tileRows;
+            long now = System.Diagnostics.Stopwatch.GetTimestamp();
+            bool any = false;
+            for (int index = 0; index < count; index++)
+            {
+                if (!_tileChangedMask[index])
+                    continue;
+                int x, y, tile_width, tile_height;
+                GetTileBounds(index, config.TileSize, out x, out y, out tile_width, out tile_height);
+                uint version = ++_tileVersions[index];
+                _tileLastChangedTicks[index] = now;
+                _tileIsQueued[index] = false;
+                if (update_hashes)
+                    _tileHashes[index] = ComputeTileHash(pixels, width, x, y, tile_width, tile_height);
+
+                var tile = EncodeTileLocked(output, pixels, width, x, y, tile_width, tile_height,
+                    config, false, version, out bool is_lossy);
+                _tileLastEncoding[index] = tile.Encoding;
+                _tileNeedsLosslessRefresh[index] = is_lossy && config.Mode != ImageQualityMode.Lossless;
+                result.Tiles.Add(tile);
+                any = true;
+            }
+            result.IsFullFrame = false;
+            if (any)
+                _firstFrame = false;
+        }
+
+        private void GetTileBounds(int index, int tile_size, out int x, out int y,
+            out int width, out int height)
+        {
+            int column = index % _tileColumns;
+            int row = index / _tileColumns;
+            x = column * tile_size;
+            y = row * tile_size;
+            width = Math.Min(tile_size, _tilePixelWidth - x);
+            height = Math.Min(tile_size, _tilePixelHeight - y);
+        }
+
+        private TileInfo EncodeTileLocked(MemoryStream output, byte[] pixels, int full_width,
+            int x, int y, int width, int height, CaptureQualityConfig config, bool is_repair,
+            uint version, out bool is_lossy)
+        {
+            var tile = _tileEncoder.EncodeTile(pixels, full_width, x, y, width, height,
+                config.Mode, config.JpegQuality, config.HighJpegQuality, is_repair, version,
+                output, out is_lossy, out _);
+            // 探测通过但运行期 WIC 4:4:4 编码失败并回退 4:2:0 时，标记画质状态需要更新。
+            if (tile.IsLossy && !tile.Actual444 && _tileEncoder.ImageEncoder.IsJpeg444Supported &&
+                (config.Mode == ImageQualityMode.HighDefinition || is_repair) &&
+                !_observedJpeg444Fallback)
+            {
+                _observedJpeg444Fallback = true;
+                _qualityStateChanged = true;
+            }
+            return tile;
+        }
+
+        private static ulong ComputeTileHash(byte[] pixels, int full_width, int x, int y,
+            int width, int height)
+        {
+            const ulong FNV_OFFSET = 14695981039346656037UL;
+            const ulong FNV_PRIME = 1099511628211UL;
+            ulong hash = FNV_OFFSET;
+            for (int row = 0; row < height; row++)
+            {
+                int offset = ((y + row) * full_width + x) * 4;
+                int end = offset + width * 4;
+                for (; offset < end; offset++)
+                {
+                    hash ^= pixels[offset];
+                    hash *= FNV_PRIME;
+                }
+            }
+            return hash;
         }
 
         /// <summary>
-        /// 将 BGRA32 像素数据中指定区域编码为 JPEG。
+        /// 静止修复：从最近一次完整像素中读取已停止变化的有损分块，按预算编码。
+        /// 返回的 Tile 已标记 IsQueued；发送失败或被新画面替换时由调用方 RequeueRepairs。
+        /// </summary>
+        internal CaptureFrame CaptureDueRepairs(MemoryStream output, int max_tiles, int max_bytes)
+        {
+            lock (_captureLock)
+            {
+                if (_disposed)
+                    return new CaptureFrame();
+                output.SetLength(0);
+                output.Position = 0;
+            }
+            return CaptureDueRepairsCore(output, max_tiles, max_bytes, false);
+        }
+
+        /// <summary>
+        /// 将到期修复分块追加到已有实时帧输出缓冲，修复分块随实时帧一起发送，
+        /// 避免连续动画时后台修复长期得不到调度。
+        /// </summary>
+        internal CaptureFrame AppendDueRepairs(MemoryStream output, int max_tiles, int max_bytes)
+        {
+            return CaptureDueRepairsCore(output, max_tiles, max_bytes, true);
+        }
+
+        private CaptureFrame CaptureDueRepairsCore(MemoryStream output, int max_tiles, int max_bytes,
+            bool append)
+        {
+            var result = new CaptureFrame();
+            lock (_captureLock)
+            {
+                if (_disposed || !_qualityConfig.UseTileProtocol || !_tileBaseValid || _firstFrame ||
+                    _latestPixels == null || _tileColumns <= 0 || _tileRows <= 0)
+                    return result;
+                var config = _qualityConfig.Clone();
+                result.UsesTileProtocol = true;
+                result.IsRepair = true;
+                result.QualityGeneration = config.Generation;
+                result.Width = _latestWidth;
+                result.Height = _latestHeight;
+                if (_latestWidth != _tilePixelWidth || _latestHeight != _tilePixelHeight)
+                    return result;
+
+                if (append)
+                {
+                    output.Position = output.Length;
+                }
+                else
+                {
+                    output.SetLength(0);
+                    output.Position = 0;
+                }
+                long start_length = output.Length;
+                int count = _tileColumns * _tileRows;
+                long now = System.Diagnostics.Stopwatch.GetTimestamp();
+                long wait_ticks = (long)Math.Max(0, config.StaticRefreshMilliseconds) *
+                    System.Diagnostics.Stopwatch.Frequency / 1000;
+                int start = _repairScanCursor % count;
+                for (int scanned = 0; scanned < count && result.Tiles.Count < max_tiles; scanned++)
+                {
+                    int index = (start + scanned) % count;
+                    if (!_tileNeedsLosslessRefresh[index] || _tileIsQueued[index])
+                        continue;
+                    if (now - _tileLastChangedTicks[index] < wait_ticks)
+                        continue;
+                    if (result.Tiles.Count > 0 && output.Length - start_length >= max_bytes)
+                        break;
+
+                    int x, y, width, height;
+                    GetTileBounds(index, config.TileSize, out x, out y, out width, out height);
+                    try
+                    {
+                        var tile = EncodeTileLocked(output, _latestPixels, _latestWidth, x, y, width, height,
+                            config, true, _tileVersions[index], out bool is_lossy);
+                        tile.IsRepair = true;
+                        _tileIsQueued[index] = true;
+                        _tileNeedsLosslessRefresh[index] = false;
+                        _tileLastEncoding[index] = tile.Encoding;
+                        result.Tiles.Add(tile);
+                    }
+                    catch (Exception ex)
+                    {
+                        Utils.FrameDiagnostics.RecordEvent("静止修复编码失败：" + ex.Message);
+                        break;
+                    }
+                    _repairScanCursor = (index + 1) % count;
+                }
+                return result;
+            }
+        }
+
+        /// <summary>修复帧被新画面替换或发送失败时，恢复同一版本分块的待修复标记。</summary>
+        internal void RequeueRepairs(IList<TileInfo> tiles)
+        {
+            if (tiles == null || tiles.Count == 0)
+                return;
+            lock (_captureLock)
+            {
+                if (_disposed || !_qualityConfig.UseTileProtocol || _tileVersions == null ||
+                    _tileColumns <= 0)
+                    return;
+                int tile_size = _qualityConfig.TileSize;
+                foreach (var tile in tiles)
+                {
+                    if (tile == null || !tile.IsRepair)
+                        continue;
+                    int column = tile.X / tile_size;
+                    int row = tile.Y / tile_size;
+                    if (column < 0 || column >= _tileColumns || row < 0 || row >= _tileRows)
+                        continue;
+                    int index = row * _tileColumns + column;
+                    // 分块版本已变化说明期间有更新画面，旧修复不能复活。
+                    if (_tileVersions[index] != tile.TileVersion)
+                        continue;
+                    _tileIsQueued[index] = false;
+                    _tileNeedsLosslessRefresh[index] = true;
+                }
+            }
+        }
+
+        /// <summary>
+        /// 将 BGRA32 像素数据中指定区域编码为 JPEG（旧版兼容路径，GDI+ 4:2:0）。
         /// 只编码脏矩形时，JPEG 体积和编码耗时都随区域面积下降。
         /// </summary>
         private void EncodeJpeg(MemoryStream output, byte[] pixels, int width, int height,
@@ -273,21 +886,14 @@ namespace LocalRemoteDesktop.Capture
                 throw new InvalidDataException("画面区域无效");
 
             var encodeWatch = System.Diagnostics.Stopwatch.StartNew();
-
-            using (var bmp = new Bitmap(regionWidth, regionHeight,
-                System.Drawing.Imaging.PixelFormat.Format32bppArgb))
+            using (var bmp = new Bitmap(regionWidth, regionHeight, PixelFormat.Format32bppArgb))
             {
-                var bmpData = bmp.LockBits(
-                    new Rectangle(0, 0, regionWidth, regionHeight),
-                    ImageLockMode.WriteOnly,
-                    System.Drawing.Imaging.PixelFormat.Format32bppArgb);
-
+                var bmpData = bmp.LockBits(new Rectangle(0, 0, regionWidth, regionHeight),
+                    ImageLockMode.WriteOnly, PixelFormat.Format32bppArgb);
                 try
                 {
                     int sourceStride = width * 4;
                     int regionStride = regionWidth * 4;
-
-                    // 按行从整屏缓冲区中截取区域，行首偏移到 region.Left。
                     for (int y = 0; y < regionHeight; y++)
                     {
                         int sourceOffset = (region.Top + y) * sourceStride + region.Left * 4;
@@ -299,20 +905,19 @@ namespace LocalRemoteDesktop.Capture
                 {
                     bmp.UnlockBits(bmpData);
                 }
-
                 bmp.Save(output, _jpegEncoder, _encoderParams);
                 encodeWatch.Stop();
                 Utils.FrameDiagnostics.RecordEncode(encodeWatch.ElapsedMilliseconds);
             }
         }
 
-        /// <summary>GDI 回退捕获（当 DXGI 不可用时）</summary>
-        private List<TileInfo> FallbackCapture(MemoryStream output, out int width, out int height)
+        /// <summary>GDI 回退捕获：DXGI 不可用时整屏截图，再复用同一套分块编码流程。</summary>
+        private CaptureFrame FallbackCaptureFrame(MemoryStream output, CaptureQualityConfig config)
         {
-            width = 0;
-            height = 0;
+            var result = new CaptureFrame();
+            result.UsesTileProtocol = config.UseTileProtocol;
+            result.QualityGeneration = config.Generation;
             Utils.FrameDiagnostics.ReportResourcesIfDue(null);
-            var result = new List<TileInfo>();
             try
             {
                 long now = System.Diagnostics.Stopwatch.GetTimestamp();
@@ -323,27 +928,81 @@ namespace LocalRemoteDesktop.Capture
                 var screens = System.Windows.Forms.Screen.AllScreens;
                 int idx = Math.Max(0, Math.Min(_monitorIndex, screens.Length - 1));
                 var bounds = screens[idx].Bounds;
-                width = bounds.Width;
-                height = bounds.Height;
+                int width = bounds.Width;
+                int height = bounds.Height;
+                result.Width = width;
+                result.Height = height;
 
                 using (var bmp = new Bitmap(width, height, PixelFormat.Format32bppArgb))
-                using (var g = Graphics.FromImage(bmp))
                 {
-                    g.CopyFromScreen(bounds.X, bounds.Y, 0, 0, bounds.Size,
-                        CopyPixelOperation.SourceCopy);
-
-                    bmp.Save(output, _jpegEncoder, _encoderParams);
-                    result.Add(new TileInfo
+                    using (var g = Graphics.FromImage(bmp))
                     {
-                        Width = width,
-                        Height = height,
-                        JpegData = output.GetBuffer(),
-                        JpegLength = (int)output.Length
-                    });
-                    if (_firstFrame || _hasReportedGdiError)
+                        g.CopyFromScreen(bounds.X, bounds.Y, 0, 0, bounds.Size,
+                            CopyPixelOperation.SourceCopy);
+                    }
+
+                    if (!config.UseTileProtocol)
+                    {
+                        bmp.Save(output, _jpegEncoder, _encoderParams);
+                        result.Tiles.Add(new TileInfo
+                        {
+                            Width = width,
+                            Height = height,
+                            JpegData = output.GetBuffer(),
+                            JpegLength = (int)output.Length,
+                            DataOffset = 0,
+                            Encoding = TileEncoding.Jpeg,
+                        });
+                        result.IsFullFrame = true;
+                        if (_firstFrame || _hasReportedGdiError)
+                        {
+                            SizeChanged = true;
+                            Utils.FrameDiagnostics.RecordEvent($"被控端 GDI 截图 {width}x{height}，JPEG {output.Length} 字节");
+                        }
+                        _firstFrame = false;
+                        _hasReportedGdiError = false;
+                        return result;
+                    }
+
+                    CopyBitmapToBgra(bmp, width, height);
+                    _latestPixels = _gdiPixels;
+                    _latestWidth = width;
+                    _latestHeight = height;
+                    EnsureTileStateLocked(width, height, config.TileSize);
+                    bool base_valid_before = _tileBaseValid;
+                    bool full = _firstFrame || !base_valid_before;
+                    bool should_report = _firstFrame || _hasReportedGdiError;
+                    if (full)
+                    {
+                        EncodeTiledFullFrameLocked(output, _gdiPixels, width, height, config, result,
+                            update_hashes: true);
+                    }
+                    else
+                    {
+                        int count = _tileColumns * _tileRows;
+                        Array.Clear(_tileChangedMask, 0, count);
+                        bool any = false;
+                        for (int index = 0; index < count; index++)
+                        {
+                            int x, y, tile_width, tile_height;
+                            GetTileBounds(index, config.TileSize, out x, out y, out tile_width, out tile_height);
+                            ulong hash = ComputeTileHash(_gdiPixels, width, x, y, tile_width, tile_height);
+                            if (hash != _tileHashes[index])
+                            {
+                                _tileHashes[index] = hash;
+                                _tileChangedMask[index] = true;
+                                any = true;
+                            }
+                        }
+                        if (any)
+                            EncodeChangedTilesLocked(output, _gdiPixels, width, height, config, result,
+                                update_hashes: false);
+                    }
+                    if (should_report)
                     {
                         SizeChanged = true;
-                        Utils.FrameDiagnostics.RecordEvent($"被控端 GDI 截图 {width}x{height}，JPEG {output.Length} 字节");
+                        Utils.FrameDiagnostics.RecordEvent($"被控端 GDI 分块截图 {width}x{height}，" +
+                            $"本次 {result.Tiles.Count} 块，共 {output.Length} 字节");
                     }
                     _firstFrame = false;
                     _hasReportedGdiError = false;
@@ -354,8 +1013,44 @@ namespace LocalRemoteDesktop.Capture
                 if (!_hasReportedGdiError)
                     Utils.FrameDiagnostics.RecordEvent($"被控端 GDI 截图失败：{ex.Message}");
                 _hasReportedGdiError = true;
+                // 异常前可能已经编码了部分分块；清空结果并按下一帧整屏恢复，不能发送半帧。
+                result.Tiles.Clear();
+                result.IsFullFrame = false;
+                _firstFrame = true;
+                _tileBaseValid = false;
+                _latestPixels = null;
+                _latestWidth = 0;
+                _latestHeight = 0;
+                ResetTileStateLocked();
             }
             return result;
+        }
+
+        private void CopyBitmapToBgra(Bitmap bitmap, int width, int height)
+        {
+            int stride = width * 4;
+            int length = checked(stride * height);
+            if (_gdiPixels == null || _gdiPixels.Length != length)
+                _gdiPixels = new byte[length];
+            var data = bitmap.LockBits(new Rectangle(0, 0, width, height),
+                ImageLockMode.ReadOnly, PixelFormat.Format32bppArgb);
+            try
+            {
+                if (data.Stride == stride)
+                {
+                    Marshal.Copy(data.Scan0, _gdiPixels, 0, length);
+                    return;
+                }
+                for (int row = 0; row < height; row++)
+                {
+                    IntPtr source = IntPtr.Add(data.Scan0, row * data.Stride);
+                    Marshal.Copy(source, _gdiPixels, row * stride, stride);
+                }
+            }
+            finally
+            {
+                bitmap.UnlockBits(data);
+            }
         }
 
         /// <summary>获取当前捕获的显示器尺寸</summary>
@@ -363,7 +1058,6 @@ namespace LocalRemoteDesktop.Capture
         {
             if (_dxgiCapture?.Initialized == true && _dxgiCapture.Width > 0)
                 return (_dxgiCapture.Width, _dxgiCapture.Height);
-
             var bounds = GetCaptureBounds();
             return (bounds.Width, bounds.Height);
         }
@@ -377,7 +1071,6 @@ namespace LocalRemoteDesktop.Capture
             var screens = System.Windows.Forms.Screen.AllScreens;
             if (screens.Length == 0)
                 return new System.Drawing.Rectangle(0, 0, 1, 1);
-
             int index = Math.Max(0, Math.Min(_monitorIndex, screens.Length - 1));
             return screens[index].Bounds;
         }
@@ -403,11 +1096,17 @@ namespace LocalRemoteDesktop.Capture
         {
             lock (_captureLock)
             {
+                if (_disposed)
+                    return;
                 _disposed = true;
                 _dxgiCapture?.Dispose();
                 _dxgiCapture = null;
+                _tileEncoder.Dispose();
                 _encoderParams?.Dispose();
                 _encoderParams = null;
+                _latestPixels = null;
+                _gdiPixels = null;
+                ReleaseTileArraysLocked();
             }
         }
     }

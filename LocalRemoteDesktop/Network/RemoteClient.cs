@@ -33,6 +33,7 @@ namespace LocalRemoteDesktop.Network
         private long _lastPong;
         private TcpClient _connecting;
         internal bool SupportsFileIds { get; private set; }
+        internal bool SupportsTileProtocol { get; private set; }
         internal Action<ProtocolFrame> ReceiveImage { get; set; }
 
         public event Action<ProtocolFrame> FrameReceived;
@@ -123,6 +124,7 @@ namespace LocalRemoteDesktop.Network
                         _client = client;
                         _queuedBytes = 0;
                         SupportsFileIds = false;
+                        SupportsTileProtocol = false;
                         _stream = stream;
                         _commands.Clear();
                         _isSendingCommands = false;
@@ -210,13 +212,15 @@ namespace LocalRemoteDesktop.Network
                         if (frame.Type == FrameType.SessionInfo)
                         {
                             _permissions = ProtocolFrame.ParseSessionInfo(frame.Payload);
-                            SupportsFileIds = frame.Payload.Length > 1 && frame.Payload[1] == 1;
+                            SupportsFileIds = ProtocolFrame.SupportsFileIds(frame.Payload);
+                            SupportsTileProtocol = ProtocolFrame.SupportsTileProtocol(frame.Payload);
                         }
                         if (frame.Type == FrameType.Heartbeat && frame.Payload.Length == 8)
                             _lastPong = System.Diagnostics.Stopwatch.GetTimestamp();
                     }
 
-                    if (frame.Type == FrameType.TileImage && receiveImage != null)
+                    if ((frame.Type == FrameType.TileImage || frame.Type == FrameType.TileBatch) &&
+                        receiveImage != null)
                         receiveImage(frame);
                     else
                         FrameReceived?.Invoke(frame);

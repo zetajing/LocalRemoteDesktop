@@ -72,6 +72,12 @@ namespace LocalRemoteDesktop.Utils
         private static int _frameCount;
         private static long _pixelBytes;
         private static long _jpegBytes;
+        private static long _repairBytes;
+        private static int _repairTiles;
+        private static int _solidTiles;
+        private static int _rawTiles;
+        private static int _pngTiles;
+        private static int _jpegTiles;
         private static string _captureMode;
 
         /// <summary>日志放在 exe 所在目录，便于现场直接找到，也不写进 C 盘用户目录。</summary>
@@ -178,6 +184,7 @@ namespace LocalRemoteDesktop.Utils
                             _pixelBytes += (long)tile.Width * tile.Height * 4;
                             if (tile.JpegData != null)
                                 _jpegBytes += tile.JpegLength;
+                            CountEncoding(tile.Encoding);
                         }
                     }
 
@@ -195,6 +202,50 @@ namespace LocalRemoteDesktop.Utils
                 // 诊断失败不能影响推流。
                 System.Diagnostics.Debug.WriteLine(
                     $"[FrameDiagnostics] Record failed: {ex.Message}");
+            }
+        }
+
+        /// <summary>记录静止修复分块；不增加显示帧数，只统计补图体积和编码类型。</summary>
+        internal static void RecordRepair(IList<Capture.ScreenCapture.TileInfo> tiles,
+            bool include_encoding_counts)
+        {
+            if (tiles == null || tiles.Count == 0)
+                return;
+            try
+            {
+                lock (SyncRoot)
+                {
+                    foreach (var tile in tiles)
+                    {
+                        _repairBytes += tile.JpegLength;
+                        _repairTiles++;
+                        if (include_encoding_counts)
+                            CountEncoding(tile.Encoding);
+                    }
+                }
+            }
+            catch (Exception ex)
+            {
+                System.Diagnostics.Debug.WriteLine($"[FrameDiagnostics] RecordRepair failed: {ex.Message}");
+            }
+        }
+
+        private static void CountEncoding(Models.TileEncoding encoding)
+        {
+            switch (encoding)
+            {
+                case Models.TileEncoding.SolidColor:
+                    _solidTiles++;
+                    break;
+                case Models.TileEncoding.RawBgr24:
+                    _rawTiles++;
+                    break;
+                case Models.TileEncoding.Png:
+                    _pngTiles++;
+                    break;
+                default:
+                    _jpegTiles++;
+                    break;
             }
         }
 
@@ -225,7 +276,10 @@ namespace LocalRemoteDesktop.Utils
             NetworkSamples.Sort();
             builder.AppendLine(
                 $"  图像写入(含等锁): 帧数={NetworkSamples.Count}  P95={Percentile(NetworkSamples, 95)}ms  " +
-                $"最大={Max(NetworkSamples)}ms  已写JPEG={_sentBytes / 1024.0 / seconds:F0}KB/s  覆盖={_replacements}");
+                $"最大={Max(NetworkSamples)}ms  已写图像={_sentBytes / 1024.0 / seconds:F0}KB/s  覆盖={_replacements}");
+            builder.AppendLine(
+                $"  分块编码: 纯色={_solidTiles}  Raw={_rawTiles}  PNG={_pngTiles}  JPEG={_jpegTiles}  " +
+                $"静止修复={_repairTiles}块/{_repairBytes / 1024.0:F0}KB");
 
             if (_acquireSamples.Count > 0)
             {
@@ -334,6 +388,12 @@ namespace LocalRemoteDesktop.Utils
             _frameCount = 0;
             _pixelBytes = 0;
             _jpegBytes = 0;
+            _repairBytes = 0;
+            _repairTiles = 0;
+            _solidTiles = 0;
+            _rawTiles = 0;
+            _pngTiles = 0;
+            _jpegTiles = 0;
         }
 
         private static double Average(List<long> values)

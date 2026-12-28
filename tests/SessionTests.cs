@@ -426,12 +426,21 @@ internal static partial class SessionTests
                 return 0;
             listener.Start();
             int port = ((IPEndPoint)listener.LocalEndpoint).Port;
+            TestImageEncoder();
+            TestTileEncoderModes();
+            TestDisplayLayout();
+            TestClientTileBatch();
+            TestFullFrameRecovery();
             TestBacklog();
             TestWorkerShutdown(listener, port);
             TestFileReceiver();
             TestCanvas();
             TestRecovery(listener, port);
             TestPointerMapping();
+            TestQualityNegotiation(listener, port);
+            TestServerTileSender();
+            TestStaticRepairScheduling();
+            TestQualityFallbackAndSettings();
             TestKeyboard(listener, port);
             TestCommands(listener, port);
             int seconds = int.Parse(args[0]);
@@ -441,7 +450,10 @@ internal static partial class SessionTests
             TestHeartbeat(listener, port);
             TestSessions(listener, port, int.Parse(args[1]));
             if (seconds > 0)
+            {
                 TestVideo(seconds);
+                TestTileStream(seconds);
+            }
             return 0;
         }
         catch (Exception ex)

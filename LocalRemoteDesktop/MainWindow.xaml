@@ -59,9 +59,11 @@
 
         <!-- 画质 -->
         <StackPanel Margin="0,16,0,0">
-            <TextBlock Text="画质" FontWeight="Bold" FontSize="12" Margin="0,0,0,6"/>
+            <TextBlock Text="旧版控制端画质" FontWeight="Bold" FontSize="12" Margin="0,0,0,6"/>
             <ComboBox x:Name="QualityCombo" Height="28"
                       SelectionChanged="OnQualityChanged"/>
+            <TextBlock FontSize="11" Foreground="#888" Margin="0,5,0,0" TextWrapping="Wrap"
+                       Text="新版控制端可在远程窗口左上角切换流畅、高清和原画模式，并按会话生效。"/>
         </StackPanel>
 
         <!-- 选项 -->

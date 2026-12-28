@@ -74,5 +74,16 @@ namespace LocalRemoteDesktop.Models
 
         /// <summary>请求下一次发送完整底图，旧版接收端会忽略此空帧。</summary>
         RequestFullFrame = 0x24,
+
+        // ---- 高清画质协议（新控制端在 SessionInfo 声明支持后才会收到以下画面帧）----
+
+        /// <summary>控制端请求本会话画质 (Client → Server) payload: [1B 协议版本][1B 模式][1B JPEG质量][1B 保留]</summary>
+        QualityRequest = 0x25,
+
+        /// <summary>被控端回报实际生效的画质与编码能力 (Server → Client)</summary>
+        QualityState = 0x26,
+
+        /// <summary>分块画面批次 (Server → Client)，一帧可拆成多个批次，批次内可含纯色/Raw/PNG/JPEG 分块</summary>
+        TileBatch = 0x27,
     }
 }

@@ -226,9 +226,8 @@ namespace LocalRemoteDesktop.Network
                         SessionStarted?.Invoke(SessionPermissions.All);
                         lock (_sendLock)
                         {
-                            // 第二字节为文件编号扩展版本，旧控制端仍只读取权限字节。
-                            var info = new ProtocolFrame(FrameType.SessionInfo,
-                                new byte[] { (byte)SessionPermissions.All, 1 });
+                            // 权限 + 文件编号版本 1 + 分块/画质协议版本 2；旧控制端只读取第 1 字节。
+                            var info = ProtocolFrame.CreateServerSessionInfo(SessionPermissions.All);
                             var bytes = info.Serialize();
                             connection.Stream.Write(bytes, 0, bytes.Length);
                             lock (_stateLock)

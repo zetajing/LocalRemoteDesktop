@@ -26,6 +26,14 @@ namespace LocalRemoteDesktop
         private Thread _captureThread;
         private ClipboardWorker _clipboard;
         private readonly FrameBuffers _buffers = new FrameBuffers();
+        private int _highJpegQuality = ScreenCapture.DefaultHighJpegQuality;
+        private int _staticRefreshMilliseconds = ScreenCapture.DefaultStaticRefreshMilliseconds;
+        private const int MaxRepairTilesPerFrame = 4;
+        private const int MaxRepairBytesPerFrame = 256 * 1024;
+        private static readonly long RepairAttemptIntervalTicks =
+            50L * System.Diagnostics.Stopwatch.Frequency / 1000;
+        private long _nextRepairAttemptTicks;
+        private long _repairPauseUntilTicks;
         private volatile bool _running;
         private readonly object _disposeLock = new object();
         private bool _disposed;
@@ -34,8 +42,12 @@ namespace LocalRemoteDesktop
         private SessionPermissions _sessionPermissions = SessionPermissions.None;
         private InputSession _inputSession;
 
-        public void Start(int port, int jpegQuality = 80, int monitorIndex = 0)
+        public void Start(int port, int jpegQuality = 80, int monitorIndex = 0,
+            int highJpegQuality = ScreenCapture.DefaultHighJpegQuality,
+            int staticRefreshMilliseconds = ScreenCapture.DefaultStaticRefreshMilliseconds)
         {
+            _highJpegQuality = Math.Max(10, Math.Min(100, highJpegQuality));
+            _staticRefreshMilliseconds = Math.Max(0, Math.Min(5000, staticRefreshMilliseconds));
             _server = new RemoteServer();
             _capture = new ScreenCapture(jpegQuality, monitorIndex);
             _running = true;
@@ -124,34 +136,42 @@ namespace LocalRemoteDesktop
                     lastCapture = System.Diagnostics.Stopwatch.GetTimestamp();
                     var captureWatch = System.Diagnostics.Stopwatch.StartNew();
                     buffer = _buffers.Rent();
-                    var tiles = _capture.CaptureChangedTiles(buffer, out int width, out int height,
-                        out bool skippedPointerUpdate);
+                    var captured = _capture.CaptureChangedFrame(buffer);
                     captureWatch.Stop();
 
-                    if (tiles.Count == 0)
+                    if (captured.Tiles.Count == 0)
                     {
+                        bool scheduled_repair = TryScheduleRepairs(sessionId);
+                        CheckQualityStateChange(sessionId);
                         // 独立光标事件已正常消费，直接让 DXGI 等下一帧。保留异常路径的限速。
-                        if (!skippedPointerUpdate && captureWatch.ElapsedMilliseconds < IdleDelayMilliseconds)
+                        if (!scheduled_repair && !captured.SkippedPointerUpdate &&
+                            captureWatch.ElapsedMilliseconds < IdleDelayMilliseconds)
                             Thread.Sleep(IdleDelayMilliseconds);
                         continue;
                     }
 
-                    if (_server.CurrentSessionId != sessionId)
+                    if (_server.CurrentSessionId != sessionId ||
+                        _capture.QualityGeneration != captured.QualityGeneration)
                     {
-                        // 旧采集任务可能消耗了新连接的首次整屏请求。
+                        // 旧采集任务或旧画质模式的结果不能发出，重新取整屏。
                         _capture.RequestFullFrame();
                         continue;
                     }
 
+                    if (captured.UsesTileProtocol && !captured.IsFullFrame && !captured.IsRepair)
+                        TryAppendRepairsToLiveFrame(captured, buffer, sessionId);
+
                     var sendWatch = System.Diagnostics.Stopwatch.StartNew();
-                    var first = tiles[0];
-                    bool isFullFrame = first.X == 0 && first.Y == 0 && first.Width == width && first.Height == height;
-                    if (EnqueueFrame(new PendingFrame(sessionId, width, height, tiles, buffer), isFullFrame))
+                    var pending = new PendingFrame(sessionId, captured.Width, captured.Height,
+                        captured.Tiles, buffer, captured.QualityGeneration,
+                        captured.UsesTileProtocol, captured.IsFullFrame, false);
+                    if (EnqueueFrame(pending, false))
                         buffer = null; // 交给发送线程，写完或被完整帧替换后归还。
                     sendWatch.Stop();
 
                     FrameDiagnostics.Record(
-                        captureWatch.ElapsedMilliseconds, sendWatch.ElapsedMilliseconds, tiles);
+                        captureWatch.ElapsedMilliseconds, sendWatch.ElapsedMilliseconds, captured.Tiles);
+                    CheckQualityStateChange(sessionId);
                 }
                 catch (Exception ex)
                 {
@@ -165,6 +185,116 @@ namespace LocalRemoteDesktop
                     _buffers.Return(buffer);
                 }
             }
+        }
+
+        /// <summary>
+        /// 按 50ms 节拍尝试安排少量静止修复；实时帧排队、网络写入慢或刚切换画质时跳过，
+        /// 避免后台补图抢占输入/实时画面的发送通道。
+        /// </summary>
+        private bool TryScheduleRepairs(long session_id)
+        {
+            lock (_frameQueueLock)
+            {
+                if (_pendingFrame != null || _pendingQualityState != null)
+                    return false;
+            }
+            if (!CanAttemptRepair(System.Diagnostics.Stopwatch.GetTimestamp()))
+                return false;
+
+            MemoryStream buffer = null;
+            try
+            {
+                buffer = _buffers.Rent();
+                var repairs = _capture.CaptureDueRepairs(buffer, MaxRepairTilesPerFrame,
+                    MaxRepairBytesPerFrame);
+                if (repairs.Tiles.Count == 0)
+                    return false;
+                if (_server.CurrentSessionId != session_id ||
+                    _capture.QualityGeneration != repairs.QualityGeneration)
+                {
+                    _capture.RequeueRepairs(repairs.Tiles);
+                    return false;
+                }
+
+                var pending = new PendingFrame(session_id, repairs.Width, repairs.Height,
+                    repairs.Tiles, buffer, repairs.QualityGeneration, true, false, true);
+                if (EnqueueFrame(pending, true))
+                {
+                    buffer = null;
+                    FrameDiagnostics.RecordRepair(repairs.Tiles, true);
+                    return true;
+                }
+                _capture.RequeueRepairs(repairs.Tiles);
+                return false;
+            }
+            finally
+            {
+                _buffers.Return(buffer);
+            }
+        }
+
+        // 只在采集线程调用。真正开始一次修复尝试才消耗 50ms 节拍；队列忙时不消耗，避免饿死。
+        private bool CanAttemptRepair(long now)
+        {
+            if (now < Interlocked.Read(ref _repairPauseUntilTicks) || now < _nextRepairAttemptTicks)
+                return false;
+            _nextRepairAttemptTicks = now + RepairAttemptIntervalTicks;
+            return true;
+        }
+
+        // 连续动画时让到期修复分块随当前实时帧一起发送，避免后台修复长期得不到发送机会。
+        private void TryAppendRepairsToLiveFrame(ScreenCapture.CaptureFrame captured, MemoryStream buffer,
+            long session_id)
+        {
+            if (!CanAttemptRepair(System.Diagnostics.Stopwatch.GetTimestamp()))
+                return;
+            var repairs = _capture.AppendDueRepairs(buffer, MaxRepairTilesPerFrame,
+                MaxRepairBytesPerFrame);
+            if (repairs.Tiles.Count == 0)
+                return;
+            if (_server.CurrentSessionId != session_id ||
+                _capture.QualityGeneration != repairs.QualityGeneration)
+            {
+                _capture.RequeueRepairs(repairs.Tiles);
+                return;
+            }
+            foreach (var tile in repairs.Tiles)
+                captured.Tiles.Add(tile);
+            FrameDiagnostics.RecordRepair(repairs.Tiles, false);
+        }
+
+        private void CheckQualityStateChange(long session_id)
+        {
+            if (!_capture.ConsumeQualityChanged())
+                return;
+            QueueCurrentQualityState(session_id);
+        }
+
+        // 运行期 WIC 4:4:4 失败回退 4:2:0：补发提示性 QualityState，不要求重发完整底图。
+        private void QueueCurrentQualityState(long session_id)
+        {
+            if (_server.CurrentSessionId != session_id)
+                return;
+            var state = _capture.GetEffectiveQuality();
+            int generation = _capture.QualityGeneration;
+            lock (_frameQueueLock)
+            {
+                if (!_running || _server.CurrentSessionId != session_id)
+                    return;
+                // 若已有尚未发送的模式切换状态，保留其“需要完整底图”语义，避免被提示性更新覆盖。
+                byte update_flags = QualityStateInfo.UpdateNoFullRefresh;
+                if (_pendingQualityState != null && _pendingQualityState.Frame.Payload.Length > 11)
+                    update_flags = _pendingQualityState.Frame.Payload[11];
+                state.UpdateFlags = update_flags;
+                _pendingQualityState = new PendingQualityState
+                {
+                    SessionId = session_id,
+                    Generation = generation,
+                    Frame = ProtocolFrame.CreateQualityState(state),
+                };
+                Monitor.PulseAll(_frameQueueLock);
+            }
+            FrameDiagnostics.RecordEvent("运行期编码器回退，更新画质状态：" + state.Description);
         }
 
         // 只在采集线程上调用，短暂重连复用纹理。释放前再次核对会话。
@@ -187,47 +317,122 @@ namespace LocalRemoteDesktop
             internal long SessionId { get; }
             internal int Width { get; }
             internal int Height { get; }
+            internal int QualityGeneration { get; }
+            internal bool UseTileProtocol { get; }
+            internal bool IsFullFrame { get; }
+            internal bool IsRepair { get; }
 
             internal MemoryStream Buffer { get; }
 
             internal PendingFrame(long sessionId, int width, int height,
-                IList<ScreenCapture.TileInfo> tiles, MemoryStream buffer)
+                IList<ScreenCapture.TileInfo> tiles, MemoryStream buffer, int qualityGeneration,
+                bool useTileProtocol, bool isFullFrame, bool isRepair)
             {
                 Buffer = buffer;
                 SessionId = sessionId;
                 Width = width;
                 Height = height;
+                QualityGeneration = qualityGeneration;
+                UseTileProtocol = useTileProtocol;
+                IsFullFrame = isFullFrame;
+                IsRepair = isRepair;
                 Tiles = tiles;
             }
 
             internal IList<ScreenCapture.TileInfo> Tiles { get; }
         }
 
+        private sealed class PendingQualityState
+        {
+            internal long SessionId;
+            internal int Generation;
+            internal ProtocolFrame Frame;
+        }
+
         private readonly object _frameQueueLock = new object();
         private PendingFrame _pendingFrame;
+        private PendingQualityState _pendingQualityState;
+        private byte[] _batchBuffer = new byte[64 * 1024];
+        private uint _batchFrameSequence;
         private Thread _frameSenderThread;
         private volatile bool _frameSenderRunning;
 
         /// <summary>
-        /// 全帧可以覆盖旧帧。局部更新依赖前一帧，等待发送线程取走后再入队。
+        /// 完整底图可以覆盖旧帧；局部更新依赖前一帧，等待发送线程取走后再入队。
+        /// 修复帧优先级最低：实时局部帧会丢弃待发修复帧，完整帧会覆盖任意待发帧。
         /// </summary>
-        private bool EnqueueFrame(PendingFrame frame, bool isFullFrame)
+        private bool EnqueueFrame(PendingFrame frame, bool isRepair)
         {
+            PendingFrame dropped_repair = null;
+            bool accepted = false;
             lock (_frameQueueLock)
             {
-                while (!isFullFrame && _pendingFrame != null && _running)
-                    Monitor.Wait(_frameQueueLock, 100);
-                if (!_running || _server.CurrentSessionId != frame.SessionId)
+                accepted = EnqueueFrameLocked(frame, isRepair, ref dropped_repair);
+                if (accepted)
+                    Monitor.PulseAll(_frameQueueLock);
+            }
+
+            if (dropped_repair != null)
+                _capture.RequeueRepairs(dropped_repair.Tiles);
+            return accepted;
+        }
+
+        private bool EnqueueFrameLocked(PendingFrame frame, bool isRepair, ref PendingFrame dropped_repair)
+        {
+            if (!_running || !_frameSenderRunning || _server.CurrentSessionId != frame.SessionId ||
+                _capture.QualityGeneration != frame.QualityGeneration)
+                return false;
+
+            if (isRepair)
+            {
+                if (_pendingFrame != null)
                     return false;
+                _pendingFrame = frame;
+                return true;
+            }
+
+            if (frame.IsFullFrame)
+            {
                 if (_pendingFrame != null)
                 {
                     _buffers.Return(_pendingFrame.Buffer);
                     FrameDiagnostics.RecordReplacement();
+                    _pendingFrame = null;
                 }
                 _pendingFrame = frame;
-                Monitor.PulseAll(_frameQueueLock);
                 return true;
             }
+
+            // 局部实时帧：待发修复帧直接让路；待发实时帧必须等发送线程取走，保持增量顺序。
+            if (_pendingFrame != null && _pendingFrame.IsRepair)
+            {
+                dropped_repair = _pendingFrame;
+                _buffers.Return(dropped_repair.Buffer);
+                _pendingFrame = null;
+            }
+            while (_pendingFrame != null && _running && _frameSenderRunning)
+            {
+                if (_server.CurrentSessionId != frame.SessionId ||
+                    _capture.QualityGeneration != frame.QualityGeneration)
+                    return false;
+                Monitor.Wait(_frameQueueLock, 100);
+                if (_pendingFrame != null && _pendingFrame.IsRepair)
+                {
+                    dropped_repair = _pendingFrame;
+                    _buffers.Return(dropped_repair.Buffer);
+                    _pendingFrame = null;
+                }
+            }
+            if (!_running || !_frameSenderRunning || _server.CurrentSessionId != frame.SessionId ||
+                _capture.QualityGeneration != frame.QualityGeneration)
+                return false;
+            if (_pendingFrame != null)
+            {
+                _buffers.Return(_pendingFrame.Buffer);
+                FrameDiagnostics.RecordReplacement();
+            }
+            _pendingFrame = frame;
+            return true;
         }
 
         private void StartFrameSender()
@@ -247,57 +452,208 @@ namespace LocalRemoteDesktop
             int sentWidth = 0, sentHeight = 0;
             while (_frameSenderRunning)
             {
-                PendingFrame frame;
+                PendingQualityState quality_state = null;
+                PendingFrame frame = null;
                 lock (_frameQueueLock)
                 {
-                    while (_pendingFrame == null && _frameSenderRunning)
+                    while (_pendingQualityState == null && _pendingFrame == null && _frameSenderRunning)
                         Monitor.Wait(_frameQueueLock);
                     if (!_frameSenderRunning)
                         return;
-                    frame = _pendingFrame;
-                    _pendingFrame = null;
-                    Monitor.PulseAll(_frameQueueLock);
+                    if (_pendingQualityState != null)
+                    {
+                        quality_state = _pendingQualityState;
+                        _pendingQualityState = null;
+                    }
+                    else
+                    {
+                        frame = _pendingFrame;
+                        _pendingFrame = null;
+                        Monitor.PulseAll(_frameQueueLock);
+                    }
+                }
+
+                if (quality_state != null)
+                {
+                    SendQualityState(quality_state);
+                    continue;
                 }
 
                 try
                 {
-                    // 分辨率和对应底图由同一线程依次发送，旧图不能越过新分辨率。
-                    long sessionId = frame.SessionId;
-                    if (sentSessionId != sessionId || sentWidth != frame.Width || sentHeight != frame.Height)
-                    {
-                        var info = new byte[4];
-                        Buffer.BlockCopy(BitConverter.GetBytes(frame.Width), 0, info, 0, 2);
-                        Buffer.BlockCopy(BitConverter.GetBytes(frame.Height), 0, info, 2, 2);
-                        if (!_server.SendForSession(sessionId, new ProtocolFrame(FrameType.ScreenInfo, info)))
-                            continue;
-
-                        sentSessionId = sessionId;
-                        sentWidth = frame.Width;
-                        sentHeight = frame.Height;
-                    }
-
-                    foreach (var tile in frame.Tiles)
-                    {
-                        var image = ProtocolFrame.FromTileBuffer(tile);
-                        var watch = System.Diagnostics.Stopwatch.StartNew();
-                        if (!_server.SendForSession(sessionId, image))
-                            break;
-                        FrameDiagnostics.RecordNetwork(watch.ElapsedMilliseconds, tile.JpegLength);
-                    }
-
-                    _server.SendForSession(sessionId, new ProtocolFrame(FrameType.TileEnd, Array.Empty<byte>()));
+                    SendFrame(frame, ref sentSessionId, ref sentWidth, ref sentHeight);
                 }
                 catch (Exception ex)
                 {
                     System.Diagnostics.Debug.WriteLine(
                         $"[Server] Frame send failed: {ex.Message}");
-                    _capture.RequestFullFrame();
+                    if (frame.IsRepair)
+                        _capture.RequeueRepairs(frame.Tiles);
+                    else
+                        _capture.RequestFullFrame();
                 }
                 finally
                 {
                     _buffers.Return(frame.Buffer);
                 }
             }
+        }
+
+        private void SendQualityState(PendingQualityState state)
+        {
+            if (_server.CurrentSessionId != state.SessionId ||
+                _capture.QualityGeneration != state.Generation)
+                return;
+            _server.SendForSession(state.SessionId, state.Frame);
+        }
+
+        private void SendFrame(PendingFrame frame, ref long sentSessionId, ref int sentWidth,
+            ref int sentHeight)
+        {
+            long sessionId = frame.SessionId;
+            if (_server.CurrentSessionId != sessionId)
+            {
+                if (frame.IsRepair)
+                    _capture.RequeueRepairs(frame.Tiles);
+                return;
+            }
+            if (_capture.QualityGeneration != frame.QualityGeneration)
+            {
+                // 画质切换已经由接收线程重置采集状态并要求完整底图，这里只丢弃旧帧。
+                return;
+            }
+
+            // 分辨率和对应底图由同一线程依次发送，旧图不能越过新分辨率。
+            if (sentSessionId != sessionId || sentWidth != frame.Width || sentHeight != frame.Height)
+            {
+                var info = new byte[4];
+                Buffer.BlockCopy(BitConverter.GetBytes(frame.Width), 0, info, 0, 2);
+                Buffer.BlockCopy(BitConverter.GetBytes(frame.Height), 0, info, 2, 2);
+                if (!_server.SendForSession(sessionId, new ProtocolFrame(FrameType.ScreenInfo, info)))
+                {
+                    if (frame.IsRepair)
+                        _capture.RequeueRepairs(frame.Tiles);
+                    return;
+                }
+                sentSessionId = sessionId;
+                sentWidth = frame.Width;
+                sentHeight = frame.Height;
+            }
+
+            bool all_sent = frame.UseTileProtocol
+                ? SendTileBatches(frame)
+                : SendLegacyTiles(frame);
+            if (!all_sent)
+            {
+                if (frame.IsRepair)
+                    _capture.RequeueRepairs(frame.Tiles);
+                else
+                    _capture.RequestFullFrame();
+                return;
+            }
+
+            if (!_server.SendForSession(sessionId, new ProtocolFrame(FrameType.TileEnd, Array.Empty<byte>())))
+            {
+                if (frame.IsRepair)
+                    _capture.RequeueRepairs(frame.Tiles);
+                else
+                    _capture.RequestFullFrame();
+            }
+        }
+
+        private bool SendLegacyTiles(PendingFrame frame)
+        {
+            foreach (var tile in frame.Tiles)
+            {
+                var image = ProtocolFrame.FromTileBuffer(tile);
+                var watch = System.Diagnostics.Stopwatch.StartNew();
+                if (!_server.SendForSession(frame.SessionId, image))
+                    return false;
+                FrameDiagnostics.RecordNetwork(watch.ElapsedMilliseconds, tile.JpegLength);
+                NoteSendLatency(watch.ElapsedMilliseconds);
+            }
+            return true;
+        }
+
+        private bool SendTileBatches(PendingFrame frame)
+        {
+            uint sequence = ++_batchFrameSequence;
+            int index = 0;
+            int tile_count = frame.Tiles.Count;
+            while (index < tile_count)
+            {
+                int batch_start = index;
+                int payload_length = TileBatchProtocol.HeaderSize;
+                int batch_count = 0;
+                bool batch_repair = frame.Tiles[index].IsRepair;
+                while (index < tile_count && batch_count < TileBatchProtocol.MaxTilesPerBatch)
+                {
+                    var candidate = frame.Tiles[index];
+                    if (candidate.IsRepair != batch_repair)
+                        break;
+                    int record_size = TileBatchProtocol.RecordHeaderSize + candidate.JpegLength;
+                    if (batch_count > 0 &&
+                        payload_length + record_size > TileBatchProtocol.MaxBatchPayloadBytes)
+                        break;
+                    payload_length += record_size;
+                    batch_count++;
+                    index++;
+                }
+
+                if (_batchBuffer.Length < payload_length)
+                    _batchBuffer = new byte[Math.Max(payload_length, 128 * 1024)];
+
+                byte flags = 0;
+                if (frame.IsFullFrame)
+                {
+                    flags |= TileBatchProtocol.FlagFullFramePart;
+                    if (batch_start == 0)
+                        flags |= TileBatchProtocol.FlagFullFrameStart;
+                }
+                if (batch_repair)
+                    flags |= TileBatchProtocol.FlagRepair;
+                if (index >= tile_count)
+                    flags |= TileBatchProtocol.FlagLastBatch;
+
+                TileBatchProtocol.WriteHeader(_batchBuffer, 0, flags, ScreenCapture.TileSize,
+                    sequence, batch_count);
+                int cursor = TileBatchProtocol.HeaderSize;
+                for (int i = batch_start; i < batch_start + batch_count; i++)
+                {
+                    var tile = frame.Tiles[i];
+                    var record = new TileRecordInfo
+                    {
+                        X = tile.X,
+                        Y = tile.Y,
+                        Width = tile.Width,
+                        Height = tile.Height,
+                        Encoding = tile.Encoding,
+                        Version = tile.TileVersion,
+                        DataLength = tile.JpegLength,
+                    };
+                    TileBatchProtocol.WriteRecordHeader(_batchBuffer, cursor, record);
+                    cursor += TileBatchProtocol.RecordHeaderSize;
+                    Buffer.BlockCopy(tile.JpegData, tile.DataOffset, _batchBuffer, cursor, tile.JpegLength);
+                    cursor += tile.JpegLength;
+                }
+
+                var batch_frame = new ProtocolFrame(FrameType.TileBatch, _batchBuffer, 0, cursor);
+                var watch = System.Diagnostics.Stopwatch.StartNew();
+                if (!_server.SendForSession(frame.SessionId, batch_frame))
+                    return false;
+                FrameDiagnostics.RecordNetwork(watch.ElapsedMilliseconds, cursor);
+                NoteSendLatency(watch.ElapsedMilliseconds);
+            }
+            return true;
+        }
+
+        private void NoteSendLatency(long milliseconds)
+        {
+            if (milliseconds < 30)
+                return;
+            // 发送明显变慢时暂停后台修复 1 秒，优先让实时画面和心跳通过。
+            Interlocked.Exchange(ref _repairPauseUntilTicks,
+                System.Diagnostics.Stopwatch.GetTimestamp() + System.Diagnostics.Stopwatch.Frequency);
         }
 
         private void StopFrameSender()
@@ -307,6 +663,7 @@ namespace LocalRemoteDesktop
                 _frameSenderRunning = false;
                 _buffers.Return(_pendingFrame?.Buffer);
                 _pendingFrame = null;
+                _pendingQualityState = null;
                 Monitor.PulseAll(_frameQueueLock);
             }
 
@@ -383,6 +740,10 @@ namespace LocalRemoteDesktop
                         _capture.RequestFullFrame();
                         break;
 
+                    case FrameType.QualityRequest:
+                        ApplyQualityRequest(frame.Payload);
+                        break;
+
                     case FrameType.Heartbeat:
                         _server?.Send(new ProtocolFrame(FrameType.Heartbeat, frame.Payload));
                         CheckFileTimeout();
@@ -410,6 +771,42 @@ namespace LocalRemoteDesktop
         }
 
         #region 会话授权与输入释放
+
+        /// <summary>
+        /// 控制端请求切换本会话画质。只允许新协议控制端使用；配置成功后发送实际生效状态，
+        /// 再由采集线程重新发送完整底图，旧控制端始终停留在旧版 JPEG 路径。
+        /// </summary>
+        private void ApplyQualityRequest(byte[] payload)
+        {
+            if (!ProtocolFrame.TryParseQualityRequest(payload, out ImageQualityMode mode, out int quality))
+                return;
+            long session_id = _server.CurrentSessionId;
+            if (session_id == 0)
+                return;
+
+            var state = _capture.ConfigureTileSession(mode, quality, _highJpegQuality,
+                _staticRefreshMilliseconds);
+            int generation = _capture.QualityGeneration;
+            var state_frame = ProtocolFrame.CreateQualityState(state);
+            lock (_frameQueueLock)
+            {
+                if (_pendingFrame != null)
+                {
+                    _buffers.Return(_pendingFrame.Buffer);
+                    _pendingFrame = null;
+                }
+                _pendingQualityState = new PendingQualityState
+                {
+                    SessionId = session_id,
+                    Generation = generation,
+                    Frame = state_frame,
+                };
+                Monitor.PulseAll(_frameQueueLock);
+            }
+            _nextRepairAttemptTicks = 0;
+            Interlocked.Exchange(ref _repairPauseUntilTicks, 0);
+            FrameDiagnostics.RecordEvent($"会话画质请求 {mode} Q{quality}，实际生效：{state.Description}");
+        }
 
         private bool HasPermission(SessionPermissions permission)
         {
@@ -475,7 +872,20 @@ namespace LocalRemoteDesktop
                 _inputSession = new InputSession();
             }
 
-            _capture.RequestFullFrame();
+            // 新会话先按旧版协议出图，收到 QualityRequest 后才切换到分块/无损协议。
+            _capture.ConfigureLegacySession();
+            lock (_frameQueueLock)
+            {
+                if (_pendingFrame != null)
+                {
+                    _buffers.Return(_pendingFrame.Buffer);
+                    _pendingFrame = null;
+                }
+                _pendingQualityState = null;
+                Monitor.PulseAll(_frameQueueLock);
+            }
+            _nextRepairAttemptTicks = 0;
+            Interlocked.Exchange(ref _repairPauseUntilTicks, 0);
             System.Diagnostics.Debug.WriteLine(
                 $"[Server] Session started with permissions {permissions}");
         }
@@ -488,6 +898,7 @@ namespace LocalRemoteDesktop
             {
                 _buffers.Return(_pendingFrame?.Buffer);
                 _pendingFrame = null;
+                _pendingQualityState = null;
                 Monitor.PulseAll(_frameQueueLock);
             }
             EndSessionState("连接已断开");
@@ -982,6 +1393,7 @@ namespace LocalRemoteDesktop
                 _server?.Dispose();
                 _clipboard?.Dispose();
                 StopFrameSender();
+                _buffers.Clear();
                 EndSessionState("被控端已停止");
                 CancelIncomingFile();
                 if (_fileWriter != null && !_fileWriter.Join(1500))

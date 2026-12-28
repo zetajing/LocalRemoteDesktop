@@ -24,8 +24,10 @@ namespace LocalRemoteDesktop
         private SingleInstanceGuard _instanceGuard;
         private MainWindow _mainWindow;
         private int _jpegQuality = ScreenCapture.DefaultJpegQuality;
+        private AppSettings _settings;
 
         internal int JpegQuality => _jpegQuality;
+        internal AppSettings Settings => _settings;
 
         /// <summary>画质档位。数值是 JPEG 质量。</summary>
         internal static readonly int[] JpegQualityPresets = { 60, 75, 85, 90, 95 };
@@ -51,6 +53,9 @@ namespace LocalRemoteDesktop
         protected override void OnStartup(StartupEventArgs e)
         {
             base.OnStartup(e);
+
+            _settings = AppSettings.Load();
+            _jpegQuality = _settings.LegacyJpegQuality;
 
             var args = e.Args ?? new string[0];
             bool autoStart = args.Contains("--autostart", StringComparer.OrdinalIgnoreCase);
@@ -99,7 +104,8 @@ namespace LocalRemoteDesktop
             _serverRunner = new ServerRunner();
             try
             {
-                _serverRunner.Start(DefaultPort, _jpegQuality);
+                _serverRunner.Start(DefaultPort, _jpegQuality, 0,
+                    _settings.HighJpegQuality, _settings.StaticRefreshMilliseconds);
             }
             catch (Exception ex)
             {
@@ -135,6 +141,11 @@ namespace LocalRemoteDesktop
         internal void ApplyJpegQuality(int quality)
         {
             _jpegQuality = quality;
+            if (_settings != null)
+            {
+                _settings.LegacyJpegQuality = quality;
+                _settings.Save();
+            }
             _serverRunner?.SetJpegQuality(quality);
         }
 

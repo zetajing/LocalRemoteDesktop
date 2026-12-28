@@ -44,14 +44,20 @@ namespace LocalRemoteDesktop.Capture
         private bool _frameAcquired;
         private static readonly int MoveRectBytes = Marshal.SizeOf<OutputDuplicateMoveRectangle>();
         private static readonly int DirtyRectBytes = Marshal.SizeOf<RawRectangle>();
+        private const int MaxDirtyRegions = 2048;
         private OutputDuplicateMoveRectangle[] _moveRects = Array.Empty<OutputDuplicateMoveRectangle>();
         private RawRectangle[] _dirtyRects = Array.Empty<RawRectangle>();
+        private RawRectangle[] _dirtyRegions = Array.Empty<RawRectangle>();
+        private int _dirtyRegionCount;
         private bool _disposed;
 
         public int Width { get; private set; }
         public int Height { get; private set; }
         internal bool CaptureFailed { get; private set; }
         internal bool SkippedPointerUpdate { get; private set; }
+        // 本帧所有实际变化区域（脏矩形 + 移动目标矩形），供 128 分块筛选使用；数组复用。
+        internal RawRectangle[] DirtyRegions => _dirtyRegions;
+        internal int DirtyRegionCount => _dirtyRegionCount;
         public bool Initialized { get; private set; }
         public int MonitorIndex { get; private set; }
 
@@ -207,6 +213,7 @@ namespace LocalRemoteDesktop.Capture
         {
             CaptureFailed = false;
             SkippedPointerUpdate = false;
+            _dirtyRegionCount = 0;
             pixels = null;
             sizeChanged = false;
             dirtyRect = new SharpDX.Mathematics.Interop.RawRectangle();
@@ -263,6 +270,7 @@ namespace LocalRemoteDesktop.Capture
                             return false;
                         bool refreshAll = true;
                         pixels = ConvertDesktop(null, ref refreshAll, default(RawRectangle));
+                        _dirtyRegionCount = 0;
                         // 空变化区域通知编码端用本次白点重新发送整张底图。
                         return true;
                     }
@@ -314,7 +322,9 @@ namespace LocalRemoteDesktop.Capture
                     bool full = !_hasDesktop || forceFullFrame || _refreshColor || IsEmpty(region);
                     pixels = ConvertDesktop(texture, ref full, region);
                     Utils.FrameDiagnostics.RecordAcquire(acquireWatch.ElapsedMilliseconds);
-                    if (!full)
+                    if (full)
+                        _dirtyRegionCount = 0;
+                    else
                         dirtyRect = region;
 
                     if (!ReleaseFrameNoThrow())
@@ -376,6 +386,7 @@ namespace LocalRemoteDesktop.Capture
             int width,
             int height)
         {
+            _dirtyRegionCount = 0;
             if (frameInfo.TotalMetadataBufferSize <= 0)
                 return new SharpDX.Mathematics.Interop.RawRectangle();
 
@@ -400,12 +411,32 @@ namespace LocalRemoteDesktop.Capture
                     moveBytes % MoveRectBytes != 0 || dirtyBytes % DirtyRectBytes != 0)
                     return new RawRectangle();
 
-                // 只读本帧实际返回的部分，数组尾部可能仍然保存上一帧的矩形。
-                for (int i = 0; i < moveBytes / MoveRectBytes; i++)
-                    Accumulate(_moveRects[i].DestinationRect, ref left, ref top, ref right, ref bottom);
+                int moveCount = moveBytes / MoveRectBytes;
+                int dirtyCount = dirtyBytes / DirtyRectBytes;
+                int totalRegions = moveCount + dirtyCount;
+                if (totalRegions > MaxDirtyRegions)
+                    return new RawRectangle();
 
-                for (int i = 0; i < dirtyBytes / DirtyRectBytes; i++)
-                    Accumulate(_dirtyRects[i], ref left, ref top, ref right, ref bottom);
+                if (_dirtyRegions.Length < totalRegions)
+                    _dirtyRegions = new RawRectangle[totalRegions];
+
+                // 只读本帧实际返回的部分，数组尾部可能仍然保存上一帧的矩形。
+                int regionCount = 0;
+                for (int i = 0; i < moveCount; i++)
+                {
+                    if (!AppendDirtyRegion(_moveRects[i].DestinationRect, width, height, ref left, ref top,
+                        ref right, ref bottom, ref regionCount))
+                        return new RawRectangle();
+                }
+
+                for (int i = 0; i < dirtyCount; i++)
+                {
+                    if (!AppendDirtyRegion(_dirtyRects[i], width, height, ref left, ref top,
+                        ref right, ref bottom, ref regionCount))
+                        return new RawRectangle();
+                }
+
+                _dirtyRegionCount = regionCount;
             }
             catch (SharpDXException ex)
             {
@@ -435,6 +466,33 @@ namespace LocalRemoteDesktop.Capture
             };
         }
 
+        // 把单个矩形裁剪到桌面范围并记录；返回 false 表示矩形数量已超过固定容量。
+        private bool AppendDirtyRegion(RawRectangle rect, int width, int height,
+            ref int left, ref int top, ref int right, ref int bottom, ref int regionCount)
+        {
+            int clippedLeft = Math.Max(0, Math.Min(width, rect.Left));
+            int clippedTop = Math.Max(0, Math.Min(height, rect.Top));
+            int clippedRight = Math.Max(0, Math.Min(width, rect.Right));
+            int clippedBottom = Math.Max(0, Math.Min(height, rect.Bottom));
+            if (clippedRight <= clippedLeft || clippedBottom <= clippedTop)
+                return true;
+            if (regionCount >= _dirtyRegions.Length || regionCount >= MaxDirtyRegions)
+                return false;
+
+            _dirtyRegions[regionCount++] = new RawRectangle
+            {
+                Left = clippedLeft,
+                Top = clippedTop,
+                Right = clippedRight,
+                Bottom = clippedBottom
+            };
+            left = Math.Min(left, clippedLeft);
+            top = Math.Min(top, clippedTop);
+            right = Math.Max(right, clippedRight);
+            bottom = Math.Max(bottom, clippedBottom);
+            return true;
+        }
+
         // GPU 行距可能包含对齐填充，目标数组按桌面宽度紧密排列。
         internal static void CopyBgraRegion(IntPtr source, int rowPitch, byte[] pixels, int stride, RawRectangle region)
         {
@@ -445,19 +503,6 @@ namespace LocalRemoteDesktop.Capture
                 var start = IntPtr.Add(source, row * rowPitch + leftBytes);
                 Marshal.Copy(start, pixels, row * stride + leftBytes, rowBytes);
             }
-        }
-
-        private static void Accumulate(
-            SharpDX.Mathematics.Interop.RawRectangle rect,
-            ref int left,
-            ref int top,
-            ref int right,
-            ref int bottom)
-        {
-            left = Math.Min(left, rect.Left);
-            top = Math.Min(top, rect.Top);
-            right = Math.Max(right, rect.Right);
-            bottom = Math.Max(bottom, rect.Bottom);
         }
 
         /// <summary>RawRectangle 没有 IsEmpty，用宽高判断。</summary>
