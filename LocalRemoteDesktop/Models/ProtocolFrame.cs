@@ -59,6 +59,9 @@ namespace LocalRemoteDesktop.Models
         internal const byte TileProtocolVersion = 2;
         internal const byte QualityProtocolVersion = 1;
         internal const int QualityStateHeaderSize = 12;
+        internal const int CursorHeaderSize = 16;
+        internal const int MaxCursorDimension = 256;
+        internal const int MaxCursorPayloadSize = 512 * 1024;
 
         public FrameType Type { get; set; }
         public byte[] Payload { get; set; } = Array.Empty<byte>();
@@ -377,6 +380,82 @@ namespace LocalRemoteDesktop.Models
             return true;
         }
 
+        /// <summary>
+        /// 构造光标更新帧：头部 16 字节 [版本=1][标志 bit0可见 bit1含形状][2B X][2B Y][2B 宽][2B 高]
+        /// [2B 热点X][2B 热点Y][2B 保留]；含形状时后接 width*height*4 字节 BGRA。
+        /// </summary>
+        public static ProtocolFrame CreateCursorUpdate(CursorUpdateInfo info)
+        {
+            bool has_shape = info.HasShape && info.ShapeBgra != null && info.Width > 0 && info.Height > 0 &&
+                info.Width <= MaxCursorDimension && info.Height <= MaxCursorDimension &&
+                info.ShapeBgra.Length >= info.Width * info.Height * 4;
+            int shape_length = has_shape ? info.Width * info.Height * 4 : 0;
+            var data = new byte[CursorHeaderSize + shape_length];
+            data[0] = 1;
+            data[1] = (byte)((info.Visible ? 1 : 0) | (has_shape ? 2 : 0));
+            WriteUInt16(data, 2, info.X);
+            WriteUInt16(data, 4, info.Y);
+            if (has_shape)
+            {
+                WriteUInt16(data, 6, info.Width);
+                WriteUInt16(data, 8, info.Height);
+                WriteUInt16(data, 10, info.HotspotX);
+                WriteUInt16(data, 12, info.HotspotY);
+                Buffer.BlockCopy(info.ShapeBgra, 0, data, CursorHeaderSize, shape_length);
+            }
+            return new ProtocolFrame(FrameType.CursorUpdate, data);
+        }
+
+        public static bool TryParseCursorUpdate(byte[] payload, out CursorUpdateInfo info)
+        {
+            info = null;
+            if (payload == null || payload.Length < CursorHeaderSize || payload[0] != 1)
+                return false;
+            byte flags = payload[1];
+            int width = BitConverter.ToUInt16(payload, 6);
+            int height = BitConverter.ToUInt16(payload, 8);
+            bool has_shape = (flags & 2) != 0;
+            if (has_shape)
+            {
+                if (width <= 0 || height <= 0 || width > MaxCursorDimension || height > MaxCursorDimension)
+                    return false;
+                int shape_length = width * height * 4;
+                if (payload.Length != CursorHeaderSize + shape_length)
+                    return false;
+                var shape = new byte[shape_length];
+                Buffer.BlockCopy(payload, CursorHeaderSize, shape, 0, shape_length);
+                info = new CursorUpdateInfo
+                {
+                    Visible = (flags & 1) != 0,
+                    X = BitConverter.ToUInt16(payload, 2),
+                    Y = BitConverter.ToUInt16(payload, 4),
+                    HasShape = true,
+                    Width = width,
+                    Height = height,
+                    HotspotX = BitConverter.ToUInt16(payload, 10),
+                    HotspotY = BitConverter.ToUInt16(payload, 12),
+                    ShapeBgra = shape,
+                };
+                return true;
+            }
+
+            info = new CursorUpdateInfo
+            {
+                Visible = (flags & 1) != 0,
+                X = BitConverter.ToUInt16(payload, 2),
+                Y = BitConverter.ToUInt16(payload, 4),
+                HasShape = false,
+            };
+            return true;
+        }
+
+        private static void WriteUInt16(byte[] buffer, int offset, int value)
+        {
+            int clamped = Math.Max(0, Math.Min(65535, value));
+            buffer[offset] = (byte)clamped;
+            buffer[offset + 1] = (byte)(clamped >> 8);
+        }
+
         /// <summary>构造 Tile 帧 — payload: [2byte X][2byte Y][2byte W][2byte H][JPEG]</summary>
         public static ProtocolFrame CreateTile(int x, int y, int w, int h, byte[] jpeg)
         {
@@ -426,6 +505,8 @@ namespace LocalRemoteDesktop.Models
                     return payloadLength <= 1024;
                 case FrameType.TileBatch:
                     return payloadLength >= TileBatchProtocol.HeaderSize && payloadLength <= 2 * 1024 * 1024;
+                case FrameType.CursorUpdate:
+                    return payloadLength >= CursorHeaderSize && payloadLength <= MaxCursorPayloadSize;
                 case FrameType.FileData:
                 case FrameType.FileEnvelope:
                     return payloadLength <= 256 * 1024 + 9;

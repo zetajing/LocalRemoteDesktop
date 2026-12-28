@@ -11,8 +11,9 @@ namespace LocalRemoteDesktop.Capture
     /// </summary>
     internal sealed class TileEncoder : IDisposable
     {
-        // 颜色种类不超过该值认为是文字、细线、表格等界面内容，高清模式下优先无损。
-        private const int MaxLosslessColors = 256;
+        // ClearType 子像素抗锯齿和彩色细线会产生数百种边缘颜色；256 色阈值会把代码编辑器误判成图片走 JPEG。
+        // 提高到 1024 色：覆盖抗锯齿文字和表格，而照片/视频/随机噪点分块仍远超该阈值。
+        private const int MaxLosslessColors = 1024;
         private const int MinPngPixels = 1024;
 
         private readonly ImageEncoder _image_encoder;

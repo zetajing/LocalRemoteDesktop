@@ -69,6 +69,8 @@ namespace LocalRemoteDesktop.Capture
         private int _repairScanCursor;
         private bool _observedJpeg444Fallback;
         private bool _qualityStateChanged;
+        private volatile bool _tileProtocolActive;
+        private CursorShapeSnapshot _cursorShapeSnapshot;
 
         /// <summary>分辨率是否在上次捕获后改变</summary>
         public bool SizeChanged { get; private set; }
@@ -88,6 +90,13 @@ namespace LocalRemoteDesktop.Capture
                     return _qualityGeneration;
             }
         }
+
+        /// <summary>当前会话是否已切换到新版分块协议（无锁读取，供光标线程判断）。</summary>
+        internal bool IsTileProtocolActive => _tileProtocolActive;
+
+        /// <summary>最近一次从 DXGI 获取的光标形状；无锁读取，可能为 null（客户端使用默认箭头）。</summary>
+        internal CursorShapeSnapshot CurrentCursorShape =>
+            System.Threading.Volatile.Read(ref _cursorShapeSnapshot);
 
         /// <summary>一个分块的编码结果，数据位于整帧输出缓冲的 DataOffset 处。</summary>
         public class TileInfo
@@ -166,6 +175,7 @@ namespace LocalRemoteDesktop.Capture
                     TargetFps = DefaultTargetFps,
                     Generation = ++_qualityGeneration,
                 };
+                _tileProtocolActive = false;
                 ResetTileStateLocked();
                 _observedJpeg444Fallback = false;
                 _qualityStateChanged = false;
@@ -194,6 +204,7 @@ namespace LocalRemoteDesktop.Capture
                     TargetFps = DefaultTargetFps,
                     Generation = ++_qualityGeneration,
                 };
+                _tileProtocolActive = true;
                 ResetTileStateLocked();
                 _observedJpeg444Fallback = false;
                 _qualityStateChanged = false;
@@ -506,6 +517,9 @@ namespace LocalRemoteDesktop.Capture
                 // 2. 捕获帧。dirtyRect 是本帧变化区域包围盒；空表示无法判断，按整屏处理。
                 bool acquired = _dxgiCapture.TryAcquireNextFrame(_firstFrame,
                     out byte[] pixels, out bool sizeChanged, out SharpDX.Mathematics.Interop.RawRectangle dirtyRect);
+                var cursor_shape = _dxgiCapture.CursorShape;
+                if (cursor_shape != null)
+                    System.Threading.Volatile.Write(ref _cursorShapeSnapshot, cursor_shape);
                 Utils.FrameDiagnostics.ReportResourcesIfDue(_dxgiCapture);
                 if (!acquired)
                 {

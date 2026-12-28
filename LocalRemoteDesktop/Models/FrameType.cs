@@ -85,5 +85,8 @@ namespace LocalRemoteDesktop.Models
 
         /// <summary>分块画面批次 (Server → Client)，一帧可拆成多个批次，批次内可含纯色/Raw/PNG/JPEG 分块</summary>
         TileBatch = 0x27,
+
+        /// <summary>远端光标位置/形状 (Server → Client)，独立于图像帧以保证鼠标低延迟</summary>
+        CursorUpdate = 0x28,
     }
 }

@@ -188,7 +188,12 @@ namespace LocalRemoteDesktop.Network
             {
                 if (!_running)
                     return;
-                _receiver = new Thread(ReceiveSessions) { IsBackground = true, Name = "ServerReceive" };
+                _receiver = new Thread(ReceiveSessions)
+                {
+                    IsBackground = true,
+                    Name = "ServerReceive",
+                    Priority = ThreadPriority.AboveNormal
+                };
                 _receiver.Start();
             }
 

@@ -112,7 +112,8 @@ namespace LocalRemoteDesktop.Network
                     var receiveThread = new Thread(() => ReceiveLoop(client, stream))
                     {
                         IsBackground = true,
-                        Name = "ClientReceive"
+                        Name = "ClientReceive",
+                        Priority = ThreadPriority.AboveNormal
                     };
 
                     lock (_stateLock)
@@ -141,7 +142,8 @@ namespace LocalRemoteDesktop.Network
                         var sender = new Thread(() => SendCommands(client))
                         {
                             IsBackground = true,
-                            Name = "ClientCommands"
+                            Name = "ClientCommands",
+                            Priority = ThreadPriority.AboveNormal
                         };
                         sender.Start();
                         receiveThread.Start();

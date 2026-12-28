@@ -108,6 +108,23 @@ namespace LocalRemoteDesktop
         private int _fullFrameAppliedCount;
         private long _fullFrameStartedTicks;
 
+        // 远端光标叠加层：位置/形状与桌面图像分离，独立低延迟刷新。
+        private readonly object _cursorLock = new object();
+        private int _pendingCursorX;
+        private int _pendingCursorY;
+        private bool _pendingCursorVisible;
+        private ImageSource _pendingCursorShape;
+        private bool _pendingCursorShapeIncluded;
+        private bool _cursorUpdatePosted;
+        private ImageSource _cursorShape;
+        private ImageSource _defaultCursorShape;
+        private int _cursorShapeWidth;
+        private int _cursorShapeHeight;
+        private int _cursorRemoteX;
+        private int _cursorRemoteY;
+        private bool _cursorVisible;
+        private bool _cursorReceived;
+
         public ClientWindow(string host, int port)
         {
             if (string.IsNullOrWhiteSpace(host))
@@ -119,6 +136,7 @@ namespace LocalRemoteDesktop
             _targetPort = port;
 
             InitializeComponent();
+            _defaultCursorShape = CreateDefaultCursorShape();
             _settings = AppSettings.Load();
             LoadSettingsIntoControls();
             Title = $"远程桌面控制 - {_targetHost}:{_targetPort}";
@@ -310,8 +328,6 @@ namespace LocalRemoteDesktop
                     ? ScrollBarVisibility.Disabled : ScrollBarVisibility.Auto;
                 if (_displayScaleKind == DisplayScaleKind.OneToOne)
                     RenderOptions.SetBitmapScalingMode(RemoteImage, BitmapScalingMode.NearestNeighbor);
-                else if (_displayScaleKind == DisplayScaleKind.Fit)
-                    RenderOptions.SetBitmapScalingMode(RemoteImage, BitmapScalingMode.Linear);
                 else
                     RenderOptions.SetBitmapScalingMode(RemoteImage, BitmapScalingMode.HighQuality);
 
@@ -319,6 +335,9 @@ namespace LocalRemoteDesktop
                 ViewportHost.Height = Math.Max(1, host_height);
                 RemoteImage.Width = Math.Max(1, image_width);
                 RemoteImage.Height = Math.Max(1, image_height);
+                CursorLayer.Width = Math.Max(1, image_width);
+                CursorLayer.Height = Math.Max(1, image_height);
+                UpdateCursorOverlay();
                 Viewport.UpdateLayout();
 
                 if (!is_fit && was_zoom)
@@ -577,6 +596,10 @@ namespace LocalRemoteDesktop
                     HandleQualityState(frame);
                     break;
 
+                case FrameType.CursorUpdate:
+                    HandleCursorUpdate(frame);
+                    break;
+
                 case FrameType.FileAccept:
                     SetFileReply(FileReplyKind.Accepted, null);
                     break;
@@ -795,6 +818,109 @@ namespace LocalRemoteDesktop
             if (state.Chroma == QualityStateInfo.Chroma444)
                 return $"高清·4:4:4 Q{state.JpegQuality}";
             return $"高清·4:2:0 回退";
+        }
+
+        private static ImageSource CreateDefaultCursorShape()
+        {
+            var geometry = StreamGeometry.Parse(
+                "M 0,0 L 0,18 L 4.5,13.5 L 8,21 L 10.5,20 L 7,12.5 L 13,12.5 Z");
+            geometry.Freeze();
+            var drawing = new GeometryDrawing(Brushes.White, new Pen(Brushes.Black, 1.5), geometry);
+            var image = new DrawingImage(drawing);
+            image.Freeze();
+            return image;
+        }
+
+        /// <summary>接收被控端独立光标帧：在接收线程创建冻结位图，UI 线程合并应用最新位置。</summary>
+        private void HandleCursorUpdate(ProtocolFrame frame)
+        {
+            if (!ProtocolFrame.TryParseCursorUpdate(frame.Payload, out CursorUpdateInfo info))
+                return;
+            ImageSource shape = null;
+            if (info.HasShape && info.ShapeBgra != null && info.Width > 0 && info.Height > 0)
+            {
+                var bitmap = System.Windows.Media.Imaging.BitmapSource.Create(
+                    info.Width, info.Height, 96, 96, PixelFormats.Bgra32, null,
+                    info.ShapeBgra, info.Width * 4);
+                bitmap.Freeze();
+                shape = bitmap;
+            }
+
+            bool post = false;
+            lock (_cursorLock)
+            {
+                _pendingCursorX = info.X;
+                _pendingCursorY = info.Y;
+                _pendingCursorVisible = info.Visible;
+                if (shape != null)
+                {
+                    _pendingCursorShape = shape;
+                    _pendingCursorShapeIncluded = true;
+                }
+                if (!_cursorUpdatePosted)
+                {
+                    _cursorUpdatePosted = true;
+                    post = true;
+                }
+            }
+            if (post)
+                PostUi(ApplyCursorUpdate);
+        }
+
+        private void ApplyCursorUpdate()
+        {
+            int x, y;
+            bool visible;
+            bool shape_included;
+            ImageSource shape;
+            lock (_cursorLock)
+            {
+                x = _pendingCursorX;
+                y = _pendingCursorY;
+                visible = _pendingCursorVisible;
+                shape_included = _pendingCursorShapeIncluded;
+                shape = _pendingCursorShape;
+                _pendingCursorShapeIncluded = false;
+                _cursorUpdatePosted = false;
+            }
+            _cursorReceived = true;
+            _cursorRemoteX = x;
+            _cursorRemoteY = y;
+            _cursorVisible = visible;
+            if (shape_included && shape != null)
+            {
+                _cursorShape = shape;
+                _cursorShapeWidth = Math.Max(1, (int)Math.Round(shape.Width));
+                _cursorShapeHeight = Math.Max(1, (int)Math.Round(shape.Height));
+            }
+            UpdateCursorOverlay();
+        }
+
+        private void UpdateCursorOverlay()
+        {
+            if (RemoteCursorImage == null || CursorLayer == null || RemoteImage == null)
+                return;
+            bool remote_cursor_active = _cursorReceived && _cursorVisible;
+            RemoteImage.Cursor = remote_cursor_active ? Cursors.None : Cursors.Arrow;
+            bool show = remote_cursor_active && _remoteWidth > 0 && RemoteImage.Width > 0;
+            RemoteCursorImage.Visibility = show ? Visibility.Visible : Visibility.Collapsed;
+            if (!show)
+                return;
+
+            double scale = RemoteImage.Width / _remoteWidth;
+            if (scale <= 0 || double.IsNaN(scale) || double.IsInfinity(scale))
+                return;
+            bool has_shape = _cursorShape != null;
+            int cursor_width = has_shape ? _cursorShapeWidth : 21;
+            int cursor_height = has_shape ? _cursorShapeHeight : 22;
+            RemoteCursorImage.Source = has_shape ? _cursorShape : _defaultCursorShape;
+            RemoteCursorImage.Width = Math.Max(1, cursor_width * scale);
+            RemoteCursorImage.Height = Math.Max(1, cursor_height * scale);
+            Canvas.SetLeft(RemoteCursorImage, _cursorRemoteX * scale);
+            Canvas.SetTop(RemoteCursorImage, _cursorRemoteY * scale);
+            RenderOptions.SetBitmapScalingMode(RemoteCursorImage,
+                _displayScaleKind == DisplayScaleKind.OneToOne
+                    ? BitmapScalingMode.NearestNeighbor : BitmapScalingMode.HighQuality);
         }
 
         private void UpdateSessionStatus(SessionPermissions permissions)
@@ -1073,8 +1199,10 @@ namespace LocalRemoteDesktop
                     FrameDiagnostics.DescribePixels(_batchDecodedPixels, first.Width, first.Height, BytesPerPixel));
             }
 
+            // 图像写入放到 Background：鼠标/键盘（Input）和远端光标（Normal）优先于画面更新，
+            // 避免高分辨率整屏刷新阻塞输入处理。
             Dispatcher.Invoke(() => DisplayBatch(tile, decoded, target_width, target_height),
-                System.Windows.Threading.DispatcherPriority.Input);
+                System.Windows.Threading.DispatcherPriority.Background);
             if (Interlocked.Read(ref _totalDisplayed) == 1)
                 FrameDiagnostics.RecordEvent("控制端首帧已写入画布");
         }
@@ -1642,6 +1770,9 @@ namespace LocalRemoteDesktop
                 // 首帧之前即断开时也需要执行延迟释放。
                 ReleaseRemoteKeys();
                 ReleaseRemoteButtons();
+                _cursorReceived = false;
+                _cursorVisible = false;
+                UpdateCursorOverlay();
                 _statsTimer.Start();
                 StatusText.Text = "连接已断开";
                 StatusText.Visibility = Visibility.Visible;

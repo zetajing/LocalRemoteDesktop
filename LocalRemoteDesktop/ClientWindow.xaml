@@ -34,6 +34,14 @@
                        Stretch="None"
                        HorizontalAlignment="Center"
                        VerticalAlignment="Center"/>
+                <!-- 远端光标独立叠加在画面上，随画面一起缩放和滚动，不拦截鼠标事件。 -->
+                <Canvas x:Name="CursorLayer" Width="0" Height="0"
+                        HorizontalAlignment="Center" VerticalAlignment="Center"
+                        IsHitTestVisible="False" ClipToBounds="False">
+                    <Image x:Name="RemoteCursorImage" Stretch="Fill"
+                           HorizontalAlignment="Left" VerticalAlignment="Top"
+                           IsHitTestVisible="False" Visibility="Collapsed"/>
+                </Canvas>
             </Grid>
         </ScrollViewer>
 

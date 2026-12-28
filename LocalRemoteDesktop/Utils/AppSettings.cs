@@ -18,7 +18,8 @@ namespace LocalRemoteDesktop.Utils
         internal int HighJpegQuality { get; set; } = ScreenCapture.DefaultHighJpegQuality;
         internal int LegacyJpegQuality { get; set; } = ScreenCapture.DefaultJpegQuality;
         internal int StaticRefreshMilliseconds { get; set; } = ScreenCapture.DefaultStaticRefreshMilliseconds;
-        internal string DisplayScale { get; set; } = "fit";
+        // 清晰度优先：新安装默认 1:1 物理像素，避免高分屏上默认放大导致文字发虚。
+        internal string DisplayScale { get; set; } = "1:1";
 
         private static readonly string StorePath = Path.Combine(
             AppDomain.CurrentDomain.BaseDirectory, "settings.ini");
@@ -86,6 +87,9 @@ namespace LocalRemoteDesktop.Utils
                 if (normalized != null)
                     settings.DisplayScale = normalized;
             }
+            // 旧版本默认 fit 且没有配置版本号时迁移到 1:1；用户显式选择过的 fit 会在下次保存后带版本号保留。
+            if (!values.ContainsKey("SettingsVersion") && settings.DisplayScale == "fit")
+                settings.DisplayScale = "1:1";
         }
 
         private static int ReadQuality(Dictionary<string, string> values, string key, int fallback)
@@ -118,6 +122,7 @@ namespace LocalRemoteDesktop.Utils
                     QualityMode == ImageQualityMode.Lossless ? "lossless" : "hd";
                 var lines = new[]
                 {
+                    "SettingsVersion=2",
                     "QualityMode=" + mode,
                     "SmoothJpegQuality=" + SmoothJpegQuality.ToString(CultureInfo.InvariantCulture),
                     "HighJpegQuality=" + HighJpegQuality.ToString(CultureInfo.InvariantCulture),

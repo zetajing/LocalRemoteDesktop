@@ -431,6 +431,10 @@ internal static partial class SessionTests
             TestDisplayLayout();
             TestClientTileBatch();
             TestFullFrameRecovery();
+            TestCursorShapeDecoder();
+            TestCursorProtocol();
+            TestCursorOverlay();
+            TestCursorSender();
             TestBacklog();
             TestWorkerShutdown(listener, port);
             TestFileReceiver();

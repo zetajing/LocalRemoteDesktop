@@ -1,8 +1,10 @@
-# 🖥 LocalRemoteDesktop v2.2 — 高清远程桌面
+# 🖥 LocalRemoteDesktop v2.2.1 — 高清远程桌面
 
 基于 **DXGI Desktop Duplication** 的局域网远程桌面工具，带独立主窗口。支持实时屏幕传输、鼠标键盘控制、剪贴板同步、文件传输。
 
 v2.2 针对远程编程、工业软件（Visual Studio、TwinCAT、TIA Portal、EPLAN）、CAD 图纸和文字阅读做了画质升级：**默认高清模式，文字/细线优先无损，动态区域 JPEG 4:4:4，静止后自动无损修复，并支持物理像素 1:1 显示**。
+
+v2.2.1 进一步对齐 RDP 的清晰度与手感：**默认显示改为 1:1 原始像素**（避免高分屏默认放大导致文字发虚）、**提高文字无损判定阈值以覆盖 ClearType 彩色边缘**、**新增独立低延迟远端光标通道**（鼠标移动不再等待桌面重绘），并把输入/光标线程优先级提到图像渲染之上。
 
 ## ✨ 特性
 
@@ -13,6 +15,8 @@ v2.2 针对远程编程、工业软件（Visual Studio、TwinCAT、TIA Portal、
 - **128×128 固定分块** — 只发送变化分块，避免两个远离的变化区域合并成一个包含大量未变化内容的大矩形；同一帧多块合并打包，每批受分块数和字节数限制
 - **静止自动无损修复** — 有损分块停止变化 300ms 后，按预算从最新原始像素读取并无损重发；用固定容量区域状态数组、区域版本号和过期丢弃防止画面倒退
 - **物理像素 1:1 显示** — 正确换算 WPF DIP 与 Windows 物理像素；支持适应窗口、高清缩放、1:1、75%/100%/125%/150%/200%；超出窗口时可滚动查看、鼠标靠近边缘自动平移、Shift+滚轮本地平移、Ctrl+滚轮缩放、双击恢复适应窗口
+- **低延迟远端光标** — 被控端独立线程约 8ms 轮询系统光标并单独发送位置/形状（`CursorUpdate`），不等待桌面采集与编码；控制端把远端光标叠加在画面上并隐藏本地箭头，鼠标移动手感接近本地
+- **默认 1:1 原始像素** — 新安装默认 1:1，避免适应窗口在高分屏上放大远程画面造成文字模糊；旧版默认 fit 的配置自动迁移到 1:1
 - **会话级画质切换** — 在控制端左上角工具栏直接选择流畅/高清/原画，被控端检查能力并切换编码参数、重新发送完整底图；控制端显示实际生效模式，4:4:4 不可用时明确显示 4:2:0 回退
 - **配置持久化** — 画质模式、显示比例、质量参数和静止等待时间保存在程序目录 `settings.ini`
 - **新旧版本兼容** — 旧控制端连接新被控端时仍走旧版 JPEG 路径；新控制端连接旧被控端时自动使用旧版 JPEG 并提示不支持画质切换
@@ -47,7 +51,7 @@ v2.2 针对远程编程、工业软件（Visual Studio、TwinCAT、TIA Portal、
 | 目标帧率 | 60 FPS | 60 FPS | 按带宽和性能决定 |
 | 网络消耗 | 较低 | 中高 | 较高 |
 
-内容分析规则：纯色分块使用 Solid Color（3 字节 BGR）；高清模式下颜色种类不超过 256 的分块视为文字/细线/界面内容，优先 PNG（小于 1024 像素或 PNG 不划算时用 Raw RGB）；颜色更多的分块使用 JPEG 4:4:4。流畅模式非纯色分块统一使用 JPEG 4:2:0。
+内容分析规则：纯色分块使用 Solid Color（3 字节 BGR）；高清模式下颜色种类不超过 1024 的分块视为文字/细线/界面内容（覆盖 ClearType 子像素抗锯齿的彩色边缘），优先 PNG（小于 1024 像素或 PNG 不划算时用 Raw RGB）；颜色更多的分块（照片/视频/噪点）使用 JPEG 4:4:4。流畅模式非纯色分块统一使用 JPEG 4:2:0。
 
 **JPEG 4:4:4 仍然是有损压缩，最终的文字保真由静止后的无损修复负责。** 原画模式不依赖修复，发送端 SDR 像素经无损链路到达控制端后逐字节一致。
 
@@ -76,6 +80,14 @@ v2.2 针对远程编程、工业软件（Visual Studio、TwinCAT、TIA Portal、
 | 拖拽文件到窗口 | 发送文件/文件夹 |
 
 1:1 模式下鼠标坐标会按当前显示尺寸和 DPI 反向换算为远程归一化坐标；多显示器 DPI 变化时重新计算显示尺寸。
+
+### 远端光标与输入延迟
+
+- 桌面图像与光标分离：光标位置/形状走独立的 `CursorUpdate` 帧，由被控端专用线程约 8ms 轮询 `GetCursorPos`/`GetCursorInfo` 发送，形状变化时才附带位图，位置变化只发 16 字节头部。
+- 控制端收到光标帧后在画面上叠加远端光标并隐藏本地箭头；光标帧用 `Normal` 优先级刷新，高于图像写入（`Background`），因此鼠标移动不被整屏刷新阻塞。
+- 输入发送/接收线程优先级为 `AboveNormal`，采集线程为 `BelowNormal`，保证键鼠命令优先于画面编码。
+- 发送锁被图像批次占用时光标帧立即放弃、下次轮询发最新位置，不阻塞光标线程。
+- 旧被控端不发 `CursorUpdate`，控制端继续显示本地箭头，行为与旧版一致。
 
 ## 架构
 
@@ -197,6 +209,7 @@ v2.2 针对远程编程、工业软件（Visual Studio、TwinCAT、TIA Portal、
 | RequestFullFrame | 0x24 | C→S | 请求下一次发送完整底图 |
 | QualityRequest | 0x25 | C→S | `[1B 协议版本=1][1B 模式 0/1/2][1B JPEG 质量][1B 保留]` |
 | QualityState | 0x26 | S→C | `[1B 版本=1][1B 模式][1B 质量][1B 色度 0=420/1=444/2=无损][1B 编码器 0=GDI+/1=WIC/2=无损][1B 能力位][1B 分块尺寸][2B 静止等待ms][2B 目标FPS][1B 保留][UTF8 描述]` |
+| CursorUpdate | 0x28 | S→C | 远端光标：`[1B 版本=1][1B 标志 bit0可见 bit1含形状][2B X][2B Y][2B 宽][2B 高][2B 热点X][2B 热点Y][2B 保留]`，含形状时后接 `宽×高×4` 字节 BGRA |
 | TileBatch | 0x27 | S→C | 分块批次，见下方格式 |
 | Heartbeat | 0xFF | 双向 | 延迟测量与保活 |
 
@@ -221,16 +234,17 @@ v2.2 针对远程编程、工业软件（Visual Studio、TwinCAT、TIA Portal、
 程序目录 `settings.ini` 示例：
 
 ```ini
+SettingsVersion=2
 QualityMode=hd
 SmoothJpegQuality=80
 HighJpegQuality=95
 LegacyJpegQuality=85
 StaticRefreshMilliseconds=300
-DisplayScale=fit
+DisplayScale=1:1
 ```
 
 - `QualityMode`：`hd`（默认）、`smooth`、`lossless`；在控制端左上角切换后立即保存。
-- `DisplayScale`：`fit`、`hd`、`1:1`、`75`、`100`、`125`、`150`、`200`；在控制端切换后保存。
+- `DisplayScale`：`fit`、`hd`、`1:1`（默认）、`75`、`100`、`125`、`150`、`200`；在控制端切换后保存。没有 `SettingsVersion` 的旧配置若为 `fit` 会自动迁移到 `1:1`。
 - `HighJpegQuality` / `SmoothJpegQuality`：控制端请求的质量；默认 95 / 80。
 - `LegacyJpegQuality`：旧控制端兼容路径及主窗口「旧版控制端画质」使用的 JPEG 质量，默认 85。
 - `StaticRefreshMilliseconds`：静止修复等待时间，默认 300ms，允许 0～5000ms。
@@ -285,6 +299,8 @@ LocalRemoteDesktop/
 │   ├── ScreenCapture.cs       # 分块采集、内容分析、静止修复状态与 GDI 回退
 │   ├── TileEncoder.cs         # 单分块内容分析 + Solid/Raw/PNG/JPEG 编码
 │   ├── ImageEncoder.cs        # WIC JPEG 4:4:4/4:2:0 + PNG，GDI+ 回退
+│   ├── CursorShapeDecoder.cs  # DXGI 单色/彩色/掩码光标形状转 BGRA
+│   ├── DesktopCursor.cs       # GetCursorPos/GetCursorInfo 轮询光标位置与可见性
 │   ├── HdrConverter.cs        # HDR CPU 转换
 │   └── HdrGpuConverter.cs     # HDR GPU 色调映射
 ├── Input/
@@ -298,6 +314,7 @@ LocalRemoteDesktop/
 │   ├── FrameType.cs           # 帧类型枚举
 │   ├── QualitySettings.cs     # 画质模式、编码类型、实际画质状态
 │   ├── TileBatchProtocol.cs   # 分块批次格式读写
+│   ├── CursorUpdateInfo.cs    # 远端光标位置/形状数据
 │   └── SessionPermissions.cs  # 会话能力位
 └── Utils/
     ├── AppSettings.cs         # settings.ini 持久化
@@ -323,6 +340,7 @@ dotnet build -c Release
 - 区域版本保护、过期修复丢弃、同版本修复重复丢弃、300ms 静止等待、修复重新排队与版本失效；
 - 新旧会话画质协商、QualityState 实际模式、4:4:4 回退诊断、旧控制端兼容（不主动发新帧、旧 TileImage 路径）；
 - 1:1 物理像素/DPI/自定义缩放布局计算、鼠标坐标反向换算；
+- 远端光标形状解码（单色/彩色/掩码）、`CursorUpdate` 协议往返、客户端光标叠加层显示/移动/隐藏、服务端光标发送线程；
 - 原有 HDR、GPU 恢复、文件传输、键盘焦点、输入释放、100 次重连与超时测试。
 
 追加压力测试：
@@ -338,7 +356,7 @@ dotnet build -c Release
 | 项目 | 状态 |
 |---|---|
 | 离线回归（含新增编码、协议、修复、兼容、显示布局测试） | 已通过 |
-| 10 秒分块流 + 旧版 JPEG 压力测试（10 秒分块流约 60+ FPS，私有内存稳定） | 已通过 |
+| 10 秒分块流 + 旧版 JPEG 压力测试（10 秒分块流约 87 FPS，私有内存稳定） | 已通过 |
 | 真实桌面采集 + 画质协商 + 分块解码 + 静止修复冒烟（本机回环，DXGI 路径与 GDI 回退路径） | 已通过 |
 | 真实双机局域网 1080P/2K/4K、不同 DPI、Visual Studio/TwinCAT/TIA Portal/EPLAN 素材验收 | **尚未验证** |
 | 连续 24～72 小时长时间运行监测 | **尚未验证** |

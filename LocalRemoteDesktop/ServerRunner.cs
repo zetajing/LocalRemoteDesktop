@@ -24,6 +24,8 @@ namespace LocalRemoteDesktop
         private RemoteServer _server;
         private ScreenCapture _capture;
         private Thread _captureThread;
+        private Thread _cursorThread;
+        private volatile bool _cursorThreadRunning;
         private ClipboardWorker _clipboard;
         private readonly FrameBuffers _buffers = new FrameBuffers();
         private int _highJpegQuality = ScreenCapture.DefaultHighJpegQuality;
@@ -72,12 +74,14 @@ namespace LocalRemoteDesktop
             })
             {
                 IsBackground = true,
-                Name = "ScreenCaptureLoop"
+                Name = "ScreenCaptureLoop",
+                Priority = ThreadPriority.BelowNormal
             };
             _captureThread.Start();
 
             // 发送与采集解耦：网络慢时丢旧帧，不拖住编码线程。
             StartFrameSender();
+            StartCursorSender();
 
             // 启动剪贴板同步
             _clipboard = new ClipboardWorker(
@@ -444,6 +448,107 @@ namespace LocalRemoteDesktop
                 Name = "FrameSender"
             };
             _frameSenderThread.Start();
+        }
+
+        private void StartCursorSender()
+        {
+            _cursorThreadRunning = true;
+            _cursorThread = new Thread(CursorSenderLoop)
+            {
+                IsBackground = true,
+                Name = "CursorSender"
+            };
+            _cursorThread.Start();
+        }
+
+        private void StopCursorSender()
+        {
+            _cursorThreadRunning = false;
+            var thread = _cursorThread;
+            _cursorThread = null;
+            if (thread != null && thread.IsAlive && !thread.Join(1000))
+                FrameDiagnostics.RecordEvent("光标发送线程仍在退出");
+        }
+
+        /// <summary>
+        /// 独立轮询系统光标并发送 CursorUpdate，不等待桌面采集/编码和图像队列；
+        /// 光标形状变化时才附带位图，位置变化只发 16 字节头部。
+        /// </summary>
+        private void CursorSenderLoop()
+        {
+            int last_x = int.MinValue, last_y = int.MinValue;
+            bool last_visible = false;
+            long last_session = 0;
+            int last_shape_version = 0;
+            while (_cursorThreadRunning)
+            {
+                try
+                {
+                    long session_id = _server.CurrentSessionId;
+                    if (session_id == 0 || _capture == null || !_capture.IsTileProtocolActive)
+                    {
+                        last_session = 0;
+                        last_x = int.MinValue;
+                        last_y = int.MinValue;
+                        Thread.Sleep(20);
+                        continue;
+                    }
+
+                    if (!Capture.DesktopCursor.TryGet(out int cursor_x, out int cursor_y,
+                            out bool cursor_showing))
+                    {
+                        Thread.Sleep(20);
+                        continue;
+                    }
+
+                    var bounds = _capture.GetCaptureBounds();
+                    bool inside = cursor_x >= bounds.Left && cursor_x < bounds.Right &&
+                        cursor_y >= bounds.Top && cursor_y < bounds.Bottom;
+                    bool visible = cursor_showing && inside;
+                    int relative_x = Math.Max(0, Math.Min(Math.Max(0, bounds.Width - 1),
+                        cursor_x - bounds.Left));
+                    int relative_y = Math.Max(0, Math.Min(Math.Max(0, bounds.Height - 1),
+                        cursor_y - bounds.Top));
+                    var shape = _capture.CurrentCursorShape;
+                    bool new_session = last_session != session_id;
+                    bool shape_changed = shape != null && (new_session || last_shape_version != shape.Version);
+                    bool position_changed = new_session || relative_x != last_x ||
+                        relative_y != last_y || visible != last_visible;
+
+                    if (position_changed || shape_changed)
+                    {
+                        var info = new CursorUpdateInfo
+                        {
+                            Visible = visible,
+                            X = relative_x,
+                            Y = relative_y,
+                            HasShape = shape_changed,
+                            Width = shape_changed ? shape.Width : 0,
+                            Height = shape_changed ? shape.Height : 0,
+                            HotspotX = shape_changed ? shape.HotspotX : 0,
+                            HotspotY = shape_changed ? shape.HotspotY : 0,
+                            ShapeBgra = shape_changed ? shape.Bgra : null,
+                        };
+                        var frame = ProtocolFrame.CreateCursorUpdate(info);
+                        // 发送锁被图像批次占用时立即放弃，下次轮询发送最新位置，不阻塞光标线程。
+                        if (_server.SendForSession(session_id, frame, false))
+                        {
+                            last_session = session_id;
+                            last_x = relative_x;
+                            last_y = relative_y;
+                            last_visible = visible;
+                            if (shape_changed)
+                                last_shape_version = shape.Version;
+                        }
+                    }
+                }
+                catch (Exception ex)
+                {
+                    System.Diagnostics.Debug.WriteLine($"[Server] Cursor sender error: {ex.Message}");
+                    Thread.Sleep(50);
+                }
+                Thread.Sleep(8);
+            }
         }
 
         private void FrameSenderLoop()
@@ -1392,6 +1497,7 @@ namespace LocalRemoteDesktop
                 // 先关闭套接字解除读写阻塞，待业务回调结束后释放键鼠和文件。
                 _server?.Dispose();
                 _clipboard?.Dispose();
+                StopCursorSender();
                 StopFrameSender();
                 _buffers.Clear();
                 EndSessionState("被控端已停止");

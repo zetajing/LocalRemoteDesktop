@@ -49,6 +49,8 @@ namespace LocalRemoteDesktop.Capture
         private RawRectangle[] _dirtyRects = Array.Empty<RawRectangle>();
         private RawRectangle[] _dirtyRegions = Array.Empty<RawRectangle>();
         private int _dirtyRegionCount;
+        private CursorShapeSnapshot _cursorShape;
+        private bool _cursorShapeFetchFailed;
         private bool _disposed;
 
         public int Width { get; private set; }
@@ -58,6 +60,7 @@ namespace LocalRemoteDesktop.Capture
         // 本帧所有实际变化区域（脏矩形 + 移动目标矩形），供 128 分块筛选使用；数组复用。
         internal RawRectangle[] DirtyRegions => _dirtyRegions;
         internal int DirtyRegionCount => _dirtyRegionCount;
+        internal CursorShapeSnapshot CursorShape => _cursorShape;
         public bool Initialized { get; private set; }
         public int MonitorIndex { get; private set; }
 
@@ -286,6 +289,7 @@ namespace LocalRemoteDesktop.Capture
 
                 acquiredThisCall = true;
                 _frameAcquired = true;
+                TryUpdateCursorShape(frameInfo);
                 // 只有鼠标更新的通知不能用来初始化桌面底图。
                 if (resource == null || (!_hasDesktop && frameInfo.LastPresentTime == 0))
                 {
@@ -372,6 +376,111 @@ namespace LocalRemoteDesktop.Capture
         {
             return _hasDesktop && !forceFullFrame && !sizeChanged && !_refreshColor &&
                    info.LastPresentTime == 0 && info.LastMouseUpdateTime != 0 && info.TotalMetadataBufferSize == 0;
+        }
+
+        /// <summary>
+        /// 在持有桌面帧期间读取光标形状。位置由独立光标线程通过 GetCursorPos 轮询，
+        /// 这样鼠标移动不必等待桌面图像编码。
+        /// </summary>
+        private void TryUpdateCursorShape(OutputDuplicateFrameInformation frame_info)
+        {
+            if (_duplication == null)
+                return;
+            bool shape_advertised = frame_info.PointerShapeBufferSize > 0;
+            if (!shape_advertised &&
+                (_cursorShape != null || _cursorShapeFetchFailed || frame_info.LastMouseUpdateTime == 0))
+                return;
+
+            int capacity = Math.Max(65536, frame_info.PointerShapeBufferSize);
+            try
+            {
+                while (true)
+                {
+                    var raw = new byte[capacity];
+                    GCHandle pin = GCHandle.Alloc(raw, GCHandleType.Pinned);
+                    int required = capacity;
+                    OutputDuplicatePointerShapeInformation shape_info = default(OutputDuplicatePointerShapeInformation);
+                    bool ok = true;
+                    try
+                    {
+                        _duplication.GetFramePointerShape(capacity, pin.AddrOfPinnedObject(),
+                            out required, out shape_info);
+                    }
+                    catch (SharpDXException ex)
+                    {
+                        ok = false;
+                        if (ex.ResultCode.Code != SharpDX.DXGI.ResultCode.MoreData.Result.Code)
+                            throw;
+                    }
+                    finally
+                    {
+                        pin.Free();
+                    }
+
+                    if (!ok)
+                    {
+                        if (required <= capacity || required > 512 * 1024)
+                        {
+                            _cursorShapeFetchFailed = !shape_advertised;
+                            return;
+                        }
+                        capacity = required;
+                        continue;
+                    }
+                    int width = shape_info.Width;
+                    int height = shape_info.Height;
+                    int pitch = shape_info.Pitch;
+                    byte[] bgra = CursorShapeDecoder.Decode(shape_info.Type, width, height, pitch,
+                        raw, Math.Min(raw.Length, required > 0 ? required : raw.Length));
+                    if (bgra == null)
+                    {
+                        _cursorShapeFetchFailed = !shape_advertised;
+                        return;
+                    }
+
+                    int hotspot_x = shape_info.HotSpot.X;
+                    int hotspot_y = shape_info.HotSpot.Y;
+                    bool changed = _cursorShape == null || _cursorShape.Width != width ||
+                        _cursorShape.Height != height || _cursorShape.HotspotX != hotspot_x ||
+                        _cursorShape.HotspotY != hotspot_y || !BytesEqual(_cursorShape.Bgra, bgra);
+                    if (changed)
+                    {
+                        _cursorShape = new CursorShapeSnapshot
+                        {
+                            Version = (_cursorShape == null ? 0 : _cursorShape.Version) + 1,
+                            Width = width,
+                            Height = height,
+                            HotspotX = hotspot_x,
+                            HotspotY = hotspot_y,
+                            Bgra = bgra,
+                        };
+                    }
+                    _cursorShapeFetchFailed = false;
+                    return;
+                }
+            }
+            catch (SharpDXException ex)
+            {
+                _cursorShapeFetchFailed = !shape_advertised;
+                System.Diagnostics.Debug.WriteLine($"[DXGICapture] Read cursor shape failed: {ex.Message}");
+            }
+            catch (Exception ex)
+            {
+                _cursorShapeFetchFailed = !shape_advertised;
+                System.Diagnostics.Debug.WriteLine($"[DXGICapture] Decode cursor shape failed: {ex.Message}");
+            }
+        }
+
+        private static bool BytesEqual(byte[] left, byte[] right)
+        {
+            if (left == null || right == null || left.Length != right.Length)
+                return false;
+            for (int i = 0; i < left.Length; i++)
+            {
+                if (left[i] != right[i])
+                    return false;
+            }
+            return true;
         }
 
         /// <summary>
@@ -738,6 +847,7 @@ namespace LocalRemoteDesktop.Capture
             _gpuRetryAt = 0;
             _legacy = false;
             _legacyRetryAt = 0;
+            _cursorShapeFetchFailed = false;
         }
 
         // DXGI 返回本进程在当前适配器的内存分段用量，集显的本地段也可能使用系统内存。
