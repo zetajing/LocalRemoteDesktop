@@ -23,38 +23,88 @@
                VerticalAlignment="Stretch"
                HorizontalAlignment="Stretch"/>
 
-        <!-- 顶部半透明统计栏 (全屏+窗口化通用) -->
-        <Border x:Name="StatsBar"
-                VerticalAlignment="Top" HorizontalAlignment="Stretch"
-                Height="36" Background="#BB1a1a2e"
-                Opacity="0" Visibility="Visible"
-                Panel.ZIndex="20">
-            <StackPanel Orientation="Horizontal" VerticalAlignment="Center"
-                        Margin="12,0">
-                <TextBlock x:Name="StatsFps" Foreground="#0f0"
-                           FontSize="14" FontWeight="Bold"
-                           VerticalAlignment="Center" Margin="0,0,16,0"/>
-                <TextBlock x:Name="StatsBandwidth" Foreground="#ccc"
-                           FontSize="13" VerticalAlignment="Center"
-                           Margin="0,0,16,0"/>
-                <TextBlock x:Name="StatsLatency" Foreground="#ccc"
-                           FontSize="13" VerticalAlignment="Center"
-                           Margin="0,0,16,0"/>
-                <TextBlock x:Name="StatsResolution" Foreground="#888"
-                           FontSize="12" VerticalAlignment="Center"/>
-                <Separator Background="#444" Margin="16,4" Width="1"/>
-                <Button x:Name="BtnSendFile" Content="发送文件"
-                        Background="#0f3460" Foreground="White" BorderThickness="0"
-                        Padding="8,4" Margin="4,0" Cursor="Hand"
-                        Click="OnSendFile"/>
-                <Button x:Name="BtnToggleFullscreen" Content="⛶ 窗口化"
-                        Background="#333" Foreground="#ccc" BorderThickness="0"
-                        Padding="8,4" Margin="4,0" Cursor="Hand"
-                        Click="OnToggleFullscreen"/>
-                <TextBlock x:Name="FileStatusText" Foreground="#aaa" FontSize="12"
-                           VerticalAlignment="Center" Margin="12,0,0,0"/>
-            </StackPanel>
+        <!-- 隐藏时仅留下不拦截点击的短柄。窄窗口等比缩小，避免按钮被截断。 -->
+        <Border x:Name="StatsHandle" Width="74" Height="7" Background="#DD172536"
+                Margin="24,0,0,0" CornerRadius="0,0,5,5" IsHitTestVisible="False"
+                HorizontalAlignment="Left" VerticalAlignment="Top">
+            <Border Background="#80D9CC" Height="2" Width="34" CornerRadius="1"/>
         </Border>
+        <Viewbox Margin="12,10,12,0" StretchDirection="DownOnly"
+                 VerticalAlignment="Top" HorizontalAlignment="Left" Panel.ZIndex="20">
+            <Border x:Name="StatsBar" Background="#F2172233" BorderBrush="#536779" BorderThickness="1"
+                    CornerRadius="10" Padding="10,6,6,6" Visibility="Collapsed"
+                    TextElement.Foreground="#E8F0F8" TextElement.FontSize="13"
+                    TextOptions.TextFormattingMode="Display">
+                <Border.Resources>
+                    <Style TargetType="Button">
+                        <Setter Property="Background" Value="#293A50"/>
+                        <Setter Property="Foreground" Value="#F0F6FC"/>
+                        <Setter Property="Padding" Value="10,0"/>
+                        <Setter Property="Height" Value="30"/>
+                        <Setter Property="Margin" Value="4,0,0,0"/>
+                        <Setter Property="Focusable" Value="False"/>
+                        <Setter Property="Cursor" Value="Hand"/>
+                        <Setter Property="Template">
+                            <Setter.Value>
+                                <ControlTemplate TargetType="Button">
+                                    <Border x:Name="Surface" Background="{TemplateBinding Background}"
+                                            Padding="{TemplateBinding Padding}" CornerRadius="6">
+                                        <ContentPresenter HorizontalAlignment="Center" VerticalAlignment="Center"/>
+                                    </Border>
+                                    <ControlTemplate.Triggers>
+                                        <Trigger Property="IsMouseOver" Value="True">
+                                            <Setter TargetName="Surface" Property="Background" Value="#3A536F"/>
+                                        </Trigger>
+                                        <Trigger Property="IsPressed" Value="True">
+                                            <Setter TargetName="Surface" Property="Background" Value="#12665E"/>
+                                        </Trigger>
+                                    </ControlTemplate.Triggers>
+                                </ControlTemplate>
+                            </Setter.Value>
+                        </Setter>
+                    </Style>
+                    <Style x:Key="MetricIcon" TargetType="TextBlock">
+                        <Setter Property="FontFamily" Value="Segoe MDL2 Assets"/>
+                        <Setter Property="Foreground" Value="#91AEC9"/>
+                        <Setter Property="Margin" Value="0,0,6,0"/>
+                        <Setter Property="VerticalAlignment" Value="Center"/>
+                    </Style>
+                </Border.Resources>
+                <StackPanel Width="610">
+                    <StackPanel Orientation="Horizontal">
+                        <Ellipse Width="7" Height="7" Fill="#64E4BD" Margin="3,0,7,0"/>
+                        <TextBlock x:Name="StatsFps" Text="— FPS" Width="69" VerticalAlignment="Center"
+                                   Foreground="#78EAC7" FontWeight="SemiBold" ToolTip="实际显示帧率"/>
+                        <TextBlock Style="{StaticResource MetricIcon}" Text="&#xE701;"/>
+                        <TextBlock x:Name="StatsLatency" Text="— ms" VerticalAlignment="Center"
+                                   Width="69" ToolTip="往返延迟 RTT"/>
+                        <TextBlock Style="{StaticResource MetricIcon}" Text="&#xE896;"/>
+                        <TextBlock x:Name="StatsBandwidth" Text="— KB/s" Width="90" VerticalAlignment="Center"
+                                   ToolTip="接收速率"/>
+                        <TextBlock x:Name="StatsResolution" Width="102" Text="— × —" Foreground="#B9CADE"
+                                   VerticalAlignment="Center" ToolTip="远程分辨率"/>
+                        <Border Width="1" Background="#40546A" Margin="0,4,5,4"/>
+                        <Button x:Name="BtnSendFile" Click="OnSendFile" ToolTip="发送文件  Ctrl+F" Width="87">
+                            <StackPanel Orientation="Horizontal">
+                                <TextBlock FontFamily="Segoe MDL2 Assets" Text="&#xE898;" VerticalAlignment="Center" Margin="0,0,6,0"/>
+                                <TextBlock Text="发送文件" FontSize="12"/>
+                            </StackPanel>
+                        </Button>
+                        <Button x:Name="BtnToggleFullscreen" Click="OnToggleFullscreen" ToolTip="切换全屏  F11" Width="80">
+                            <StackPanel Orientation="Horizontal">
+                                <TextBlock x:Name="ModeIcon" FontFamily="Segoe MDL2 Assets" VerticalAlignment="Center" Margin="0,0,6,0"/>
+                                <TextBlock x:Name="ModeText" FontSize="12"/>
+                            </StackPanel>
+                        </Button>
+                        <Button x:Name="BtnPin" Width="32" Padding="0" Click="OnPinClick" Background="Transparent"
+                                ToolTip="固定工具栏  F12" FontFamily="Segoe MDL2 Assets" Content="&#xE718;"/>
+                    </StackPanel>
+                    <TextBlock x:Name="FrameCounts" Margin="4,5,0,1" FontSize="12" Foreground="#A9BFD6" Visibility="Collapsed"/>
+                    <TextBlock x:Name="FileStatusText" Margin="4,5,4,1" FontSize="12" Visibility="Collapsed"
+                               TextTrimming="CharacterEllipsis" ToolTip="{Binding Text, RelativeSource={RelativeSource Self}}"/>
+                </StackPanel>
+            </Border>
+        </Viewbox>
 
         <!-- 连接状态 -->
         <TextBlock x:Name="StatusText"
@@ -66,6 +116,7 @@
 
         <!-- 底部提示 -->
         <TextBlock x:Name="BottomHint"
+                   IsHitTestVisible="False"
                    Text="F11 切换全屏  |  Esc 退出  |  Ctrl+F 发送文件  |  拖拽文件到窗口即可发送"
                    Foreground="#666" FontSize="13"
                    VerticalAlignment="Bottom" HorizontalAlignment="Center"

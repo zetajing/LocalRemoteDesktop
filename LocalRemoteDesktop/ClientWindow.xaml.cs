@@ -65,7 +65,6 @@ namespace LocalRemoteDesktop
             _screen = System.Windows.Forms.Screen.PrimaryScreen;
             Title = $"远程桌面控制 - {_targetHost}:{_targetPort}";
             GoFullscreen();
-            BtnToggleFullscreen.Content = "⛶ 窗口化";
 
             // 帧率统计定时器（每 500ms 刷新）
             _statsTimer = new System.Windows.Threading.DispatcherTimer
@@ -74,13 +73,13 @@ namespace LocalRemoteDesktop
             };
             _statsTimer.Tick += UpdateStats;
 
-            // 鼠标移入 StatsBar 区域时显示
-            MouseMove += (s, e) =>
+            _hideStatsTimer = new System.Windows.Threading.DispatcherTimer
             {
-                var pos = e.GetPosition(this);
-                if (pos.Y < 40)
-                    ShowStatsBar();
+                Interval = TimeSpan.FromSeconds(3)
             };
+            _hideStatsTimer.Tick += HideStatsBar;
+            RemoteImage.LostMouseCapture += (sender, args) => ReleaseRemoteButtons();
+            Deactivated += (sender, args) => ReleaseRemoteButtons();
 
             _latencyWatch.Start();
             _statsWindowStartTicks = _latencyWatch.ElapsedTicks;
@@ -98,8 +97,8 @@ namespace LocalRemoteDesktop
             Width = _screen.Bounds.Width;
             Height = _screen.Bounds.Height;
             Topmost = true;
-            StatsBar.Visibility = Visibility.Visible;
-            BtnToggleFullscreen.Content = "⛶ 窗口化";
+            ModeText.Text = "窗口化";
+            ModeIcon.Text = "\uE73F";
         }
 
         private void GoWindowed()
@@ -112,8 +111,8 @@ namespace LocalRemoteDesktop
             Height = _screen.Bounds.Height * 0.75;
             Left = (_screen.Bounds.Width - Width) / 2;
             Top = (_screen.Bounds.Height - Height) / 2;
-            StatsBar.Visibility = Visibility.Visible;
-            BtnToggleFullscreen.Content = "⛶ 全屏";
+            ModeText.Text = "全屏";
+            ModeIcon.Text = "\uE740";
         }
 
         private void ToggleFullscreen()
@@ -487,9 +486,9 @@ namespace LocalRemoteDesktop
                     FrameDiagnostics.DescribePixels(_decodedPixels, width, height, BytesPerPixel));
             }
 
-            // 一次只提交一帧。写入完成后才复用缓冲区，UI 忙时不积压整屏图像。
+            // 与输入同优先级，避免写图反复插到已排队的鼠标事件之前。
             Dispatcher.Invoke(() => DisplayPixels(tile, width, height),
-                System.Windows.Threading.DispatcherPriority.Render);
+                System.Windows.Threading.DispatcherPriority.Input);
             if (Interlocked.Read(ref _totalDisplayed) == 1)
                 FrameDiagnostics.RecordEvent("控制端首帧已写入画布");
         }
@@ -543,6 +542,8 @@ namespace LocalRemoteDesktop
             {
                 _hasReceivedFrame = true;
                 StatusText.Visibility = Visibility.Collapsed;
+                BottomHint.Visibility = Visibility.Collapsed;
+                ShowStatsBar();
             }
         }
 
@@ -569,6 +570,7 @@ namespace LocalRemoteDesktop
                 if (_isClosing)
                     return;
                 // 首帧之前即断开时也需要执行延迟释放。
+                ReleaseRemoteButtons();
                 _statsTimer.Start();
                 StatusText.Text = "连接已断开";
                 StatusText.Visibility = Visibility.Visible;
@@ -652,20 +654,36 @@ namespace LocalRemoteDesktop
 
         private void ShowStatsBar()
         {
-            if (_statsBarPinned) return;
-            StatsBar.Opacity = 1;
-            _hideStatsTimer?.Stop();
-            _hideStatsTimer = new System.Windows.Threading.DispatcherTimer
-            {
-                Interval = TimeSpan.FromSeconds(3)
-            };
-            _hideStatsTimer.Tick += (s, e) =>
-            {
-                if (!_statsBarPinned)
-                    StatsBar.Opacity = 0;
-                _hideStatsTimer.Stop();
-            };
-            _hideStatsTimer.Start();
+            if (_isClosing)
+                return;
+            StatsBar.Visibility = Visibility.Visible;
+            StatsHandle.Visibility = Visibility.Collapsed;
+            _hideStatsTimer.Stop();
+            if (!_statsBarPinned)
+                _hideStatsTimer.Start();
+        }
+
+        private void HideStatsBar(object sender, EventArgs e)
+        {
+            if (_statsBarPinned || StatsBar.IsMouseOver)
+                return;
+            _hideStatsTimer.Stop();
+            StatsBar.Visibility = Visibility.Collapsed;
+            StatsHandle.Visibility = Visibility.Visible;
+        }
+
+        private void OnPinClick(object sender, RoutedEventArgs e)
+        {
+            ToggleStatsPin();
+        }
+
+        private void ToggleStatsPin()
+        {
+            _statsBarPinned = !_statsBarPinned;
+            BtnPin.Content = _statsBarPinned ? "\uE77A" : "\uE718";
+            BtnPin.ToolTip = _statsBarPinned ? "取消固定  F12" : "固定工具栏  F12";
+            FrameCounts.Visibility = _statsBarPinned ? Visibility.Visible : Visibility.Collapsed;
+            ShowStatsBar();
         }
 
         private void UpdateStats(object sender, EventArgs e)
@@ -711,11 +729,11 @@ namespace LocalRemoteDesktop
             int fps = (int)Math.Round(displayedFrames / elapsedSeconds);
             double kbps = receivedBytes / elapsedSeconds / 1024.0;
 
-            StatsFps.Text = $"FPS: {fps}";
-            StatsBandwidth.Text = $"带宽: {kbps:F0} KB/s";
-            StatsLatency.Text = $"RTT: {_roundTripMilliseconds}ms";
-            StatsResolution.Text = $"{_remoteWidth}x{_remoteHeight}   收图 {Interlocked.Read(ref _receivedImageCount)}" +
-                $" / 显示 {Interlocked.Read(ref _totalDisplayed)}";
+            StatsFps.Text = $"{fps} FPS";
+            StatsBandwidth.Text = kbps >= 1024 ? $"{kbps / 1024:F1} MB/s" : $"{kbps:F0} KB/s";
+            StatsLatency.Text = $"{_roundTripMilliseconds} ms";
+            StatsResolution.Text = $"{_remoteWidth} × {_remoteHeight}";
+            FrameCounts.Text = $"收图 {Interlocked.Read(ref _receivedImageCount)}    显示 {Interlocked.Read(ref _totalDisplayed)}";
 
             _statsWindowStartTicks = _latencyWatch.ElapsedTicks;
         }
@@ -1155,6 +1173,8 @@ namespace LocalRemoteDesktop
             {
                 Interlocked.Exchange(ref _statusPosted, 0);
                 FileStatusText.Text = _pendingStatus;
+                FileStatusText.Visibility = Visibility.Visible;
+                ShowStatsBar();
             }));
         }
 
@@ -1252,78 +1272,113 @@ namespace LocalRemoteDesktop
             PostStatus("被控端当前只允许查看，键鼠输入未生效");
         }
 
+        private bool _remoteLeftDown;
+        private bool _remoteRightDown;
+
+        private bool TrySendPointer(MouseEventArgs e)
+        {
+            bool dragging = _remoteLeftDown || _remoteRightDown;
+            if (!CanControlInput() || _canvas == null || (!dragging && StatsBar.IsMouseOver))
+                return false;
+
+            var position = e.GetPosition(RemoteImage);
+            if (!TryMapPointer(position, RemoteImage.RenderSize, _remoteWidth, _remoteHeight,
+                dragging, out float x, out float y))
+                return false;
+            _client.QueueCommand(ProtocolFrame.CreateMouseMove(x, y));
+            return true;
+        }
+
+        // Uniform 缩放下先去除黑边，再按实际像素映射。只有拖动越界时才吸附到画面边缘。
+        private static bool TryMapPointer(Point position, Size view, int width, int height,
+            bool dragging, out float x, out float y)
+        {
+            x = y = 0;
+            if (width <= 0 || height <= 0 || view.Width <= 0 || view.Height <= 0)
+                return false;
+
+            double scale = Math.Min(view.Width / width, view.Height / height);
+            double pixelX = (position.X - (view.Width - width * scale) / 2) / scale;
+            double pixelY = (position.Y - (view.Height - height * scale) / 2) / scale;
+            if (!dragging && (pixelX < 0 || pixelY < 0 || pixelX >= width || pixelY >= height))
+                return false;
+
+            x = (float)Math.Min(1, Math.Max(0, pixelX / Math.Max(1, width - 1)));
+            y = (float)Math.Min(1, Math.Max(0, pixelY / Math.Max(1, height - 1)));
+            return true;
+        }
+
         protected override void OnMouseMove(MouseEventArgs e)
         {
             base.OnMouseMove(e);
-            if (!CanControlInput() || _remoteWidth == 0 || _remoteHeight == 0) return;
-
-            // 获取鼠标相对于 RemoteImage 控件的位置
-            var pos = e.GetPosition(RemoteImage);
-            double imgW = RemoteImage.ActualWidth;
-            double imgH = RemoteImage.ActualHeight;
-            if (imgW <= 0 || imgH <= 0) return;
-
-            // 计算 Stretch="Uniform" 下实际画面的矩形区域（处理 letterboxing）
-            double scale = Math.Min(imgW / _remoteWidth, imgH / _remoteHeight);
-            double drawW = _remoteWidth * scale;
-            double drawH = _remoteHeight * scale;
-            double offsetX = (imgW - drawW) / 2;
-            double offsetY = (imgH - drawH) / 2;
-
-            // 光标在画面内的相对位置
-            double relX = (pos.X - offsetX) / drawW;
-            double relY = (pos.Y - offsetY) / drawH;
-
-            // 裁剪到 [0, 1]（光标可能在 letterbox 黑边区域外）
-            relX = Math.Max(0, Math.Min(1, relX));
-            relY = Math.Max(0, Math.Min(1, relY));
-
-            var frame = ProtocolFrame.CreateMouseMove((float)relX, (float)relY);
-            _client?.QueueCommand(frame);
+            if (!_remoteLeftDown && !_remoteRightDown && StatsBar.Visibility != Visibility.Visible)
+            {
+                var position = e.GetPosition(this);
+                if (position.X >= 20 && position.X <= 102 && position.Y <= 9)
+                    ShowStatsBar();
+            }
+            TrySendPointer(e);
         }
 
         protected override void OnMouseDown(MouseButtonEventArgs e)
         {
             base.OnMouseDown(e);
-            if (!_isConnected) return;
+            if (!_isConnected || StatsBar.IsMouseOver ||
+                (e.ChangedButton != MouseButton.Left && e.ChangedButton != MouseButton.Right))
+                return;
             if (!CanControlInput())
             {
                 NotifyReadOnlySession();
                 return;
             }
 
-            FrameType type;
-            switch (e.ChangedButton)
-            {
-                case MouseButton.Left: type = FrameType.MouseLeftDown; break;
-                case MouseButton.Right: type = FrameType.MouseRightDown; break;
-                default: return;
-            }
-            _client?.QueueCommand(new ProtocolFrame(type, Array.Empty<byte>()));
+            // 快速移动后点击时，先补发当前位置，再发送按钮，不能沿用上一条移动消息的坐标。
+            if (!TrySendPointer(e) || (!RemoteImage.IsMouseCaptured && !RemoteImage.CaptureMouse()))
+                return;
+
+            bool left = e.ChangedButton == MouseButton.Left;
+            if (left)
+                _remoteLeftDown = true;
+            else
+                _remoteRightDown = true;
+            var type = left ? FrameType.MouseLeftDown : FrameType.MouseRightDown;
+            _client.QueueCommand(new ProtocolFrame(type, Array.Empty<byte>()));
         }
 
         protected override void OnMouseUp(MouseButtonEventArgs e)
         {
             base.OnMouseUp(e);
-            // 松开事件不看授权：授权在按下期间被收回时，仍要把 Up 发出去，避免被控端残留按下状态。
-            if (!_isConnected) return;
+            bool left = e.ChangedButton == MouseButton.Left && _remoteLeftDown;
+            bool right = e.ChangedButton == MouseButton.Right && _remoteRightDown;
+            if (!left && !right)
+                return;
 
-            FrameType type;
-            switch (e.ChangedButton)
+            TrySendPointer(e);
+            ReleaseRemoteButtons(left, right);
+        }
+
+        private void ReleaseRemoteButtons(bool left = true, bool right = true)
+        {
+            // 拖出窗口、切换应用或丢失捕获时仍要补发松开，授权变化不能留下按下状态。
+            if (left && _remoteLeftDown)
             {
-                case MouseButton.Left: type = FrameType.MouseLeftUp; break;
-                case MouseButton.Right: type = FrameType.MouseRightUp; break;
-                default: return;
+                _remoteLeftDown = false;
+                _client?.QueueCommand(new ProtocolFrame(FrameType.MouseLeftUp, Array.Empty<byte>()));
             }
-            _client?.QueueCommand(new ProtocolFrame(type, Array.Empty<byte>()));
+            if (right && _remoteRightDown)
+            {
+                _remoteRightDown = false;
+                _client?.QueueCommand(new ProtocolFrame(FrameType.MouseRightUp, Array.Empty<byte>()));
+            }
+            if (!_remoteLeftDown && !_remoteRightDown && RemoteImage.IsMouseCaptured)
+                RemoteImage.ReleaseMouseCapture();
         }
 
         protected override void OnMouseWheel(MouseWheelEventArgs e)
         {
             base.OnMouseWheel(e);
-            if (!CanControlInput()) return;
-
-            _client?.QueueCommand(ProtocolFrame.CreateMouseWheel(e.Delta));
+            if (TrySendPointer(e))
+                _client.QueueCommand(ProtocolFrame.CreateMouseWheel(e.Delta));
         }
 
         #endregion
@@ -1349,8 +1404,8 @@ namespace LocalRemoteDesktop
             }
             else if (e.Key == Key.F12)
             {
-                _statsBarPinned = !_statsBarPinned;
-                StatsBar.Opacity = _statsBarPinned ? 1 : 0;
+                if (!e.IsRepeat)
+                    ToggleStatsPin();
                 e.Handled = true;
             }
         }
@@ -1358,7 +1413,7 @@ namespace LocalRemoteDesktop
         private void OnKeyDown(object sender, KeyEventArgs e)
         {
             if (!_isConnected) return;
-            if (e.Key == Key.Escape || e.Key == Key.F11) return;
+            if (e.Key == Key.Escape || e.Key == Key.F11 || e.Key == Key.F12) return;
             if (!CanControlInput())
             {
                 NotifyReadOnlySession();
@@ -1373,7 +1428,7 @@ namespace LocalRemoteDesktop
         {
             // 松开事件不看授权：与鼠标按钮同理，授权在按下期间被收回时仍要补发 KeyUp。
             if (!_isConnected) return;
-            if (e.Key == Key.Escape || e.Key == Key.F11) return;
+            if (e.Key == Key.Escape || e.Key == Key.F11 || e.Key == Key.F12) return;
 
             var vk = KeyInterop.VirtualKeyFromKey(e.Key);
             _client?.QueueCommand(ProtocolFrame.CreateKeyEvent(FrameType.KeyUp, vk));

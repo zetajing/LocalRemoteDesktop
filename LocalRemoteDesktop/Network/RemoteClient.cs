@@ -135,6 +135,13 @@ namespace LocalRemoteDesktop.Network
 
                     try
                     {
+                        // 每个连接复用一条发送线程，避免鼠标连续移动时反复排队到线程池。
+                        var sender = new Thread(() => SendCommands(client))
+                        {
+                            IsBackground = true,
+                            Name = "ClientCommands"
+                        };
+                        sender.Start();
                         receiveThread.Start();
                     }
                     catch
@@ -257,7 +264,7 @@ namespace LocalRemoteDesktop.Network
                     if (!_isSendingCommands)
                     {
                         _isSendingCommands = true;
-                        ThreadPool.QueueUserWorkItem(_ => SendCommands(client));
+                        Monitor.PulseAll(_stateLock);
                     }
                     return;
                 }
@@ -275,14 +282,14 @@ namespace LocalRemoteDesktop.Network
                 ProtocolFrame frame;
                 lock (_stateLock)
                 {
-                    if (!_running || _client != client)
-                        return;
-                    if (_commands.Count == 0)
+                    while (_running && _client == client && _commands.Count == 0)
                     {
                         _isSendingCommands = false;
                         Monitor.PulseAll(_stateLock);
-                        return;
+                        Monitor.Wait(_stateLock);
                     }
+                    if (!_running || _client != client)
+                        return;
                     frame = _commands.First.Value;
                     _commands.RemoveFirst();
                     _queuedBytes -= frame.Payload.Length + 5;
@@ -362,6 +369,7 @@ namespace LocalRemoteDesktop.Network
                 _client = null;
                 _stream = null;
                 _commands.Clear();
+                Monitor.PulseAll(_stateLock);
             }
 
             stream?.Close();
@@ -394,6 +402,7 @@ namespace LocalRemoteDesktop.Network
                     _client = null;
                     _stream = null;
                     _commands.Clear();
+                    Monitor.PulseAll(_stateLock);
                 }
             }
 

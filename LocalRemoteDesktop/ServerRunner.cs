@@ -329,7 +329,7 @@ namespace LocalRemoteDesktop
                 switch (frame.Type)
                 {
                     case FrameType.MouseMove:
-                        if (frame.Payload.Length >= 8)
+                        if (frame.Payload.Length >= 8 && HasPermission(SessionPermissions.ControlInput))
                         {
                             var x = BitConverter.ToSingle(frame.Payload, 0);
                             var y = BitConverter.ToSingle(frame.Payload, 4);

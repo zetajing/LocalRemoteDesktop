@@ -118,6 +118,26 @@ internal static partial class SessionTests
         }
     }
 
+    private static void TestPointerMapping()
+    {
+        var map = typeof(ClientWindow).GetMethod("TryMapPointer", BindingFlags.NonPublic | BindingFlags.Static);
+        // 1920×1080 画面在 960×640 窗口中，上下黑边各 50。
+        object[] args = { new System.Windows.Point(480, 20), new System.Windows.Size(960, 640),
+            1920, 1080, false, 0f, 0f };
+        Check(!(bool)map.Invoke(null, args), "letterbox click");
+        args[4] = true;
+        Check((bool)map.Invoke(null, args) && (float)args[6] == 0, "drag outside");
+        args[4] = false;
+        for (int i = 0; i < 1920; i++)
+        {
+            int row = i % 1080;
+            args[0] = new System.Windows.Point(i / 2.0, 50 + row / 2.0);
+            Check((bool)map.Invoke(null, args) && Math.Round((float)args[5] * 1919) == i &&
+                Math.Round((float)args[6] * 1079) == row, "pixel mismatch");
+        }
+        Console.WriteLine("PASS 1920 mouse positions, black bars and drag clipping");
+    }
+
     private static void TestCommands(TcpListener listener, int port)
     {
         using (var client = new RemoteClient())
@@ -144,6 +164,14 @@ internal static partial class SessionTests
                 Check(ProtocolFrame.ReadFrom(stream).Type == FrameType.KeyDown, "key down");
                 Check(ProtocolFrame.ReadFrom(stream).Type == FrameType.KeyUp, "key up");
                 Check(ProtocolFrame.ReadFrom(stream).Type == FrameType.RequestFullFrame, "refresh");
+                Call(client, "QueueCommand", ProtocolFrame.CreateMouseMove(0.25f, 0.5f));
+                Call(client, "QueueCommand", new ProtocolFrame(FrameType.MouseLeftDown, null));
+                Call(client, "QueueCommand", ProtocolFrame.CreateMouseMove(1, 1));
+                Call(client, "QueueCommand", new ProtocolFrame(FrameType.MouseLeftUp, null));
+                Check(ProtocolFrame.ReadFrom(stream).Type == FrameType.MouseMove, "click position");
+                Check(ProtocolFrame.ReadFrom(stream).Type == FrameType.MouseLeftDown, "click down");
+                Check(ProtocolFrame.ReadFrom(stream).Type == FrameType.MouseMove, "drag position");
+                Check(ProtocolFrame.ReadFrom(stream).Type == FrameType.MouseLeftUp, "click release");
                 Console.WriteLine("PASS 1000 moves, key order and refresh");
             }
         }
@@ -352,6 +380,7 @@ internal static partial class SessionTests
             TestFileReceiver();
             TestCanvas();
             TestRecovery(listener, port);
+            TestPointerMapping();
             TestCommands(listener, port);
             int seconds = int.Parse(args[0]);
             TestFileProtocol(listener, port, false);

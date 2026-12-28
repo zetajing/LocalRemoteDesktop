@@ -94,8 +94,9 @@ namespace LocalRemoteDesktop.Input
         /// </summary>
         public static void MoveMouse(float normX, float normY, System.Drawing.Rectangle screenBounds)
         {
-            int pixelX = screenBounds.X + (int)(normX * Math.Max(screenBounds.Width - 1, 1));
-            int pixelY = screenBounds.Y + (int)(normY * Math.Max(screenBounds.Height - 1, 1));
+            // 四舍五入消除归一化浮点数往返后向左上方偏移一个像素的问题。
+            int pixelX = screenBounds.X + (int)Math.Round(normX * Math.Max(screenBounds.Width - 1, 0));
+            int pixelY = screenBounds.Y + (int)Math.Round(normY * Math.Max(screenBounds.Height - 1, 0));
             SetCursorPos(pixelX, pixelY);
         }
 
