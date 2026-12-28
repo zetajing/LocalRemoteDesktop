@@ -143,7 +143,7 @@ namespace LocalRemoteDesktop.Capture
             // 公开接口仍交给调用者独占的精确长度数组。
             using (var output = new MemoryStream())
             {
-                var tiles = CaptureChangedTiles(output, out _, out _);
+                var tiles = CaptureChangedTiles(output, out _, out _, out _);
                 if (tiles.Count != 0)
                     tiles[0].JpegData = output.ToArray();
                 return tiles;
@@ -151,8 +151,10 @@ namespace LocalRemoteDesktop.Capture
         }
 
         // 返回本次实际采集的尺寸，避免切屏后取到另一个显示器的分辨率。
-        internal List<TileInfo> CaptureChangedTiles(MemoryStream output, out int width, out int height)
+        internal List<TileInfo> CaptureChangedTiles(MemoryStream output, out int width, out int height,
+            out bool skippedPointerUpdate)
         {
+            skippedPointerUpdate = false;
             width = 0;
             height = 0;
             var result = new List<TileInfo>();
@@ -188,6 +190,7 @@ namespace LocalRemoteDesktop.Capture
                 Utils.FrameDiagnostics.ReportResourcesIfDue(_dxgiCapture);
                 if (!acquired)
                 {
+                    skippedPointerUpdate = _dxgiCapture.SkippedPointerUpdate;
                     // 普通静止超时不触发重建。真正失败后重新取整屏，避免漏掉变化区域。
                     if (_dxgiCapture.CaptureFailed)
                     {

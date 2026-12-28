@@ -327,6 +327,7 @@ namespace LocalRemoteDesktop
                     // 完整底图已排在后续增量前面，可恢复接收。显示成功后才停止心跳补图。
                     if (full)
                         _skipPatches = false;
+                    pending.IsFullFrame = full;
                     pending.RecoveryGeneration = _recoveryGeneration;
                     _pendingFrame?.Owner?.ReleaseImage();
                     _pendingFrame = pending;
@@ -370,6 +371,23 @@ namespace LocalRemoteDesktop
                 PostStatus(message);
         }
 
+        private void ReportDecodeError(TileFrame failed, string message)
+        {
+            lock (_pendingFrameLock)
+            {
+                // 单线程顺序解码，待处理的底图一定比失败帧新。让它先尝试恢复。
+                if (_isClosing || failed.Version != _screenVersion ||
+                    failed.RecoveryGeneration != _recoveryGeneration || _pendingFrame?.IsFullFrame == true)
+                    return;
+
+                // 依赖失败帧的增量不能再合成到画布。
+                _pendingFrame?.Owner?.ReleaseImage();
+                _pendingFrame = null;
+                Monitor.PulseAll(_pendingFrameLock);
+                ReportFirstFrameError(message);
+            }
+        }
+
         private void DecodePendingFrames()
         {
             while (!_isClosing)
@@ -393,8 +411,7 @@ namespace LocalRemoteDesktop
                 }
                 catch (Exception ex)
                 {
-                    if (!_isClosing && pending.Version == Volatile.Read(ref _screenVersion))
-                        ReportFirstFrameError($"画面处理失败：{ex.Message}");
+                    ReportDecodeError(pending, $"画面处理失败：{ex.Message}");
                 }
                 finally
                 {
@@ -424,6 +441,7 @@ namespace LocalRemoteDesktop
             public byte[] Jpeg { get; }
             internal ProtocolFrame Owner;
             internal int RecoveryGeneration;
+            internal bool IsFullFrame;
             internal int Offset;
             internal int Count;
         }

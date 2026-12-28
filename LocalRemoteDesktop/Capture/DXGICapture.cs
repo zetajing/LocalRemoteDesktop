@@ -51,6 +51,7 @@ namespace LocalRemoteDesktop.Capture
         public int Width { get; private set; }
         public int Height { get; private set; }
         internal bool CaptureFailed { get; private set; }
+        internal bool SkippedPointerUpdate { get; private set; }
         public bool Initialized { get; private set; }
         public int MonitorIndex { get; private set; }
 
@@ -205,6 +206,7 @@ namespace LocalRemoteDesktop.Capture
             out bool sizeChanged, out RawRectangle dirtyRect)
         {
             CaptureFailed = false;
+            SkippedPointerUpdate = false;
             pixels = null;
             sizeChanged = false;
             dirtyRect = new SharpDX.Mathematics.Interop.RawRectangle();
@@ -291,7 +293,13 @@ namespace LocalRemoteDesktop.Capture
                     // 硬件光标独立移动时桌面像素没变。必须先核对纹理尺寸与格式，不能漏掉换屏或补图。
                     if (ShouldSkipPointerUpdate(frameInfo, forceFullFrame, sizeChanged))
                     {
-                        ReleaseFrame();
+                        if (ReleaseFrameNoThrow())
+                            SkippedPointerUpdate = true;
+                        else
+                        {
+                            CaptureFailed = true;
+                            Initialized = false;
+                        }
                         return false;
                     }
                     if (sizeChanged)

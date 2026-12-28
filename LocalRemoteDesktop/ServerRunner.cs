@@ -124,13 +124,14 @@ namespace LocalRemoteDesktop
                     lastCapture = System.Diagnostics.Stopwatch.GetTimestamp();
                     var captureWatch = System.Diagnostics.Stopwatch.StartNew();
                     buffer = _buffers.Rent();
-                    var tiles = _capture.CaptureChangedTiles(buffer, out int width, out int height);
+                    var tiles = _capture.CaptureChangedTiles(buffer, out int width, out int height,
+                        out bool skippedPointerUpdate);
                     captureWatch.Stop();
 
                     if (tiles.Count == 0)
                     {
-                        // DXGI 超时通常已等待 100ms；截图立即失败时限速，避免空转。
-                        if (captureWatch.ElapsedMilliseconds < IdleDelayMilliseconds)
+                        // 独立光标事件已正常消费，直接让 DXGI 等下一帧。保留异常路径的限速。
+                        if (!skippedPointerUpdate && captureWatch.ElapsedMilliseconds < IdleDelayMilliseconds)
                             Thread.Sleep(IdleDelayMilliseconds);
                         continue;
                     }
@@ -384,6 +385,7 @@ namespace LocalRemoteDesktop
 
                     case FrameType.Heartbeat:
                         _server?.Send(new ProtocolFrame(FrameType.Heartbeat, frame.Payload));
+                        CheckFileTimeout();
                         break;
 
                     // ---- 剪贴板同步 ----
@@ -497,8 +499,12 @@ namespace LocalRemoteDesktop
         // 16 MiB/s 的发送限速下约能缓冲半秒。另限帧数，避免大量小块耗尽内存。
         private const int MaxPendingFileBytes = 8 * 1024 * 1024;
         private const int MaxPendingFileFrames = 256;
+        // 心跳每 2 秒检查一次，预留时间在控制端 15 秒受理、30 秒完成超时之前回报。
+        private const int FileOpenTimeoutSeconds = 10;
+        private const int FileProgressTimeoutSeconds = 20;
         private readonly object _fileReceiveLock = new object();
         private Thread _fileWriter;
+        private bool _fileWriterBusy;
         private bool _stopFileWriter;
         private IncomingFile _incomingFile;
 
@@ -510,7 +516,10 @@ namespace LocalRemoteDesktop
             public readonly Queue<ProtocolFrame> Pending = new Queue<ProtocolFrame>();
             public int PendingBytes;
             public bool EndQueued;
-            public bool Overflow;
+            public long LastProgress = System.Diagnostics.Stopwatch.GetTimestamp();
+            public bool Accepted;
+            public bool Committing;
+            public string AbortReason;
         }
 
         private void QueueFileFrame(ProtocolFrame frame, int id)
@@ -526,7 +535,7 @@ namespace LocalRemoteDesktop
                 {
                     if (!_running)
                         return;
-                    if (allowed && _incomingFile == null)
+                    if (allowed && _incomingFile == null && !_fileWriterBusy)
                     {
                         _stopFileWriter = false;
                         _incomingFile = new IncomingFile { Session = session, Id = id, Request = frame };
@@ -540,31 +549,64 @@ namespace LocalRemoteDesktop
                         return;
                     }
                 }
-                RejectFileRequest(session, id, allowed ? "已有文件传输中" : "被控端未授权接收文件");
+                RejectFileRequest(session, id, allowed ? "文件接收忙，请稍后重试" : "被控端未授权接收文件");
                 return;
             }
 
+            IncomingFile file;
             lock (_fileReceiveLock)
             {
-                var file = _incomingFile;
-                if (file == null || file.Session != session || file.Id != id || file.EndQueued || file.Overflow)
+                file = _incomingFile;
+                if (file == null || file.Session != session || file.Id != id || file.EndQueued ||
+                    file.AbortReason != null || !file.Accepted)
                     return;
 
                 if (file.Pending.Count >= MaxPendingFileFrames ||
                     frame.Payload.Length > MaxPendingFileBytes - file.PendingBytes)
                 {
-                    file.Overflow = true;
-                    file.Pending.Clear();
-                    file.PendingBytes = 0;
+                    AbortFileLocked(file, "磁盘写入积压，已中止当前文件");
                 }
                 else
                 {
                     file.Pending.Enqueue(frame);
                     file.PendingBytes += frame.Payload.Length;
                     file.EndQueued = frame.Type == FrameType.FileEnd;
+                    Monitor.Pulse(_fileReceiveLock);
+                    return;
                 }
-                Monitor.Pulse(_fileReceiveLock);
             }
+            SendTransferResult(file, false, file.AbortReason);
+        }
+
+        private void CheckFileTimeout()
+        {
+            IncomingFile file;
+            lock (_fileReceiveLock)
+            {
+                file = _incomingFile;
+                // 文件移动已开始时结果可能不确定，不能把已保存的文件回报为失败。
+                if (file == null || file.AbortReason != null || file.Committing)
+                    return;
+                long elapsed = System.Diagnostics.Stopwatch.GetTimestamp() - file.LastProgress;
+                int seconds = file.Accepted ? FileProgressTimeoutSeconds : FileOpenTimeoutSeconds;
+                if (elapsed < seconds * System.Diagnostics.Stopwatch.Frequency)
+                    return;
+                AbortFileLocked(file, "文件接收超时，已中止当前文件");
+            }
+
+            if (file.Accepted)
+                SendTransferResult(file, false, file.AbortReason);
+            else
+                RejectFileRequest(file.Session, file.Id, file.AbortReason);
+        }
+
+        // 只撤销任务并清空缓存。磁盘调用返回前保留写入线程的占用状态，回执由接收线程发送一次。
+        private void AbortFileLocked(IncomingFile file, string reason)
+        {
+            file.AbortReason = reason;
+            file.Pending.Clear();
+            file.PendingBytes = 0;
+            Monitor.Pulse(_fileReceiveLock);
         }
 
         private void CancelIncomingFile()
@@ -597,6 +639,12 @@ namespace LocalRemoteDesktop
                         return;
                     }
                     file = _incomingFile;
+                    if (file.AbortReason != null)
+                    {
+                        _incomingFile = null;
+                        continue;
+                    }
+                    _fileWriterBusy = true;
                 }
 
                 bool accepted = false;
@@ -619,9 +667,12 @@ namespace LocalRemoteDesktop
 
                 lock (_fileReceiveLock)
                 {
+                    _fileWriterBusy = false;
                     if (_incomingFile != file || !_running)
                         continue;
                     _incomingFile = null;
+                    if (file.AbortReason != null)
+                        continue;
                 }
                 if (accepted)
                     SendTransferResult(file, succeeded, message);
@@ -663,6 +714,13 @@ namespace LocalRemoteDesktop
                 {
                     created = true;
                     var reply = ProtocolFrame.ForFile(FrameType.FileAccept, file.Id, Array.Empty<byte>());
+                    lock (_fileReceiveLock)
+                    {
+                        if (!_running || _incomingFile != file || file.AbortReason != null)
+                            throw new InvalidDataException("文件接收已取消");
+                        file.Accepted = true;
+                        file.LastProgress = System.Diagnostics.Stopwatch.GetTimestamp();
+                    }
                     accepted = _server.SendForSession(file.Session, reply);
                     if (!accepted)
                         throw new InvalidDataException("文件接收确认发送失败");
@@ -673,8 +731,9 @@ namespace LocalRemoteDesktop
                 // 刷盘期间可能已断线或换了会话。只允许仍然有效的任务提交文件。
                 lock (_fileReceiveLock)
                 {
-                    if (!_running || _incomingFile != file)
+                    if (!_running || _incomingFile != file || file.AbortReason != null)
                         throw new InvalidDataException("文件接收已取消");
+                    file.Committing = true;
                 }
                 string finalPath = MoveTempFileAtomically(tempPath, destination);
                 created = false;
@@ -705,12 +764,12 @@ namespace LocalRemoteDesktop
                 ProtocolFrame frame;
                 lock (_fileReceiveLock)
                 {
-                    while (_running && _incomingFile == file && !file.Overflow && file.Pending.Count == 0)
+                    while (_running && _incomingFile == file && file.AbortReason == null && file.Pending.Count == 0)
                         Monitor.Wait(_fileReceiveLock);
                     if (!_running || _incomingFile != file)
                         throw new InvalidDataException("文件接收已取消");
-                    if (file.Overflow)
-                        throw new InvalidDataException("磁盘写入积压，已中止当前文件");
+                    if (file.AbortReason != null)
+                        throw new InvalidDataException(file.AbortReason);
                     frame = file.Pending.Dequeue();
                     file.PendingBytes -= frame.Payload.Length;
                 }
@@ -732,6 +791,8 @@ namespace LocalRemoteDesktop
                 if (written > expectedSize - length)
                     throw new InvalidDataException("接收数据超过声明的文件大小");
                 stream.Write(frame.Payload, 4, length);
+                lock (_fileReceiveLock)
+                    file.LastProgress = System.Diagnostics.Stopwatch.GetTimestamp();
                 written += length;
                 nextSequence++;
             }

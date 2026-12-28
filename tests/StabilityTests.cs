@@ -30,6 +30,18 @@ internal static partial class SessionTests
             Check((int)Field(window, "_recoveryGeneration").GetValue(window) == 1, "repeated recovery");
             Call(window, "HandleTileImage", ProtocolFrame.CreateTile(0, 0, 8, 8, jpeg));
             Check(!(bool)Field(window, "_skipPatches").GetValue(window), "patches still blocked");
+            var latest = Field(window, "_pendingFrame").GetValue(window);
+            var failed = Activator.CreateInstance(latest.GetType(), 1, 1, 1, 2, 2, jpeg);
+            Field(failed, "RecoveryGeneration").SetValue(failed, 1);
+            Call(window, "ReportDecodeError", failed, "late error");
+            Check(Field(window, "_pendingFrame").GetValue(window) == latest &&
+                !(bool)Field(window, "_skipPatches").GetValue(window), "late error blocked new full");
+            Field(window, "_decodedPixels").SetValue(window, new byte[256]);
+            Call(window, "DisplayPixels", latest, 8, 8);
+            Field(window, "_pendingFrame").SetValue(window, null);
+            Call(window, "HandleTileImage", tile);
+            Check((int)Field(window, "_needsFullFrame").GetValue(window) == 0 &&
+                Field(window, "_pendingFrame").GetValue(window) != null, "next patch dropped");
             Console.WriteLine("PASS 10000 stalled patches in {0}ms, one recovery", watch.ElapsedMilliseconds);
         }
         finally
@@ -88,6 +100,7 @@ internal static partial class SessionTests
         object file = Activator.CreateInstance(typeof(ServerRunner).GetNestedType("IncomingFile",
             System.Reflection.BindingFlags.NonPublic));
         file.GetType().GetField("Session").SetValue(file, session);
+        file.GetType().GetField("Accepted").SetValue(file, true);
         Field(runner, "_incomingFile").SetValue(runner, file);
         var disk = new SlowStream();
         Exception error = null;
@@ -100,15 +113,35 @@ internal static partial class SessionTests
         writer.Start();
         try
         {
-            var block = new ProtocolFrame(FrameType.FileData, new byte[blockSize]);
+            bool timeout = blockSize == 0;
+            var block = new ProtocolFrame(FrameType.FileData, new byte[Math.Max(8, blockSize)]);
             WriteFrame(stream, block);
             Check(disk.Busy.Wait(2000), "writer never started");
-            int count = Math.Min(256, 8 * 1024 * 1024 / blockSize);
-            for (int i = 0; i <= count; i++)
-                WriteFrame(stream, block);
+            if (timeout)
+            {
+                // 模拟卡住 21 秒，不需要真的等待。
+                lock (Field(runner, "_fileReceiveLock").GetValue(runner))
+                    file.GetType().GetField("LastProgress").SetValue(file,
+                        Stopwatch.GetTimestamp() - 21L * Stopwatch.Frequency);
+            }
+            else
+            {
+                int count = Math.Min(256, 8 * 1024 * 1024 / blockSize);
+                for (int i = 0; i <= count; i++)
+                    WriteFrame(stream, block);
+            }
             WriteFrame(stream, new ProtocolFrame(FrameType.Heartbeat, new byte[8]));
-            Check(ProtocolFrame.ReadFrom(stream).Type == FrameType.Heartbeat, "heartbeat stalled");
-            Check((bool)file.GetType().GetField("Overflow").GetValue(file), "unbounded queue");
+            var first = ProtocolFrame.ReadFrom(stream);
+            var second = ProtocolFrame.ReadFrom(stream);
+            var result = timeout ? second : first;
+            Check((timeout ? first : second).Type == FrameType.Heartbeat, "heartbeat stalled");
+            Check(result.Type == FrameType.FileTransferResult && result.Payload[0] == 0, "late failure");
+            WriteFrame(stream, FileMessage(FrameType.FileRequest, 88, new byte[0]));
+            var busy = ProtocolFrame.ReadFrom(stream);
+            Check(busy.Payload[0] == (byte)FrameType.FileReject && BitConverter.ToInt32(busy.Payload, 1) == 88,
+                "new transfer during blocked write");
+            WriteFrame(stream, new ProtocolFrame(FrameType.Heartbeat, new byte[8]));
+            Check(ProtocolFrame.ReadFrom(stream).Type == FrameType.Heartbeat, "duplicate reply");
             Check((int)file.GetType().GetField("PendingBytes").GetValue(file) == 0, "retained blocks");
         }
         finally
@@ -120,7 +153,21 @@ internal static partial class SessionTests
             disk.Resume.Dispose();
             disk.Dispose();
         }
-        Check(error is InvalidDataException && error.Message.Contains("积压"), "overflow not reported");
+        Check(error is InvalidDataException && error.Message.Contains(blockSize == 0 ? "超时" : "积压"), "abort");
+    }
+
+    private static void TestOpenTimeout(ServerRunner runner, NetworkStream stream, long session)
+    {
+        var file = Activator.CreateInstance(typeof(ServerRunner).GetNestedType("IncomingFile",
+            System.Reflection.BindingFlags.NonPublic));
+        file.GetType().GetField("Session").SetValue(file, session);
+        file.GetType().GetField("LastProgress").SetValue(file,
+            Stopwatch.GetTimestamp() - 11L * Stopwatch.Frequency);
+        Field(runner, "_incomingFile").SetValue(runner, file);
+        WriteFrame(stream, new ProtocolFrame(FrameType.Heartbeat, new byte[8]));
+        Check(ProtocolFrame.ReadFrom(stream).Type == FrameType.Heartbeat, "open blocked heartbeat");
+        Check(ProtocolFrame.ReadFrom(stream).Type == FrameType.FileReject, "missing open timeout");
+        Call(runner, "CancelIncomingFile");
     }
 
     private static void TestFileReceiver()
@@ -156,8 +203,10 @@ internal static partial class SessionTests
                     var stream = peer.GetStream();
                     Check(ProtocolFrame.ReadFrom(stream).Type == FrameType.SessionInfo, "session");
                     Check(SpinWait.SpinUntil(() => server.IsConnected, 2000), "file session not ready");
+                    TestOpenTimeout(runner, stream, GetSession(server));
                     TestSlowDisk(runner, stream, GetSession(server), 8);
                     TestSlowDisk(runner, stream, GetSession(server), 65540);
+                    TestSlowDisk(runner, stream, GetSession(server), 0);
 
                     // 先故意发错序号，再用同一连接写入唯一命名的测试文件，逐字节核对后清理。
                     var request = new byte[9 + name.Length];
