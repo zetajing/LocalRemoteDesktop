@@ -201,6 +201,7 @@ namespace LocalRemoteDesktop.Capture
         private int CountDistinctColors(byte[] pixels, int full_width, int x, int y, int width, int height)
         {
             _colors.Clear();
+            int previous_rgb = -1;
             for (int row = 0; row < height; row++)
             {
                 int offset = ((y + row) * full_width + x) * 4;
@@ -208,6 +209,10 @@ namespace LocalRemoteDesktop.Capture
                 for (; offset < end; offset += 4)
                 {
                     int rgb = pixels[offset] | (pixels[offset + 1] << 8) | (pixels[offset + 2] << 16);
+                    // 文字背景中连续相同的颜色只查一次，保持原有的精确颜色计数和无损阈值。
+                    if (rgb == previous_rgb)
+                        continue;
+                    previous_rgb = rgb;
                     _colors.Add(rgb);
                     if (_colors.Count > MaxLosslessColors)
                         return _colors.Count;

@@ -100,6 +100,11 @@ namespace LocalRemoteDesktop
         private readonly Queue<TileFrame> _batchQueue = new Queue<TileFrame>();
         private int _batchQueuedBytes;
         private int _batchesBeforeNextMerge;
+        private long _batchReportStart;
+        private int _mergedTiles;
+        private readonly List<long> _queueTimes = new List<long>();
+        private readonly List<long> _decodeTimes = new List<long>();
+        private readonly List<long> _displayTimes = new List<long>();
         private const int MERGE_QUEUE_THRESHOLD = 4;
         private static readonly System.Threading.Tasks.ParallelOptions DecodeOptions =
             new System.Threading.Tasks.ParallelOptions { MaxDegreeOfParallelism = Math.Min(3, Environment.ProcessorCount) };
@@ -1120,6 +1125,7 @@ namespace LocalRemoteDesktop
                     }
                     pending.IsFullFrame = is_full;
                     pending.RecoveryGeneration = _recoveryGeneration;
+                    pending.QueuedAt = System.Diagnostics.Stopwatch.GetTimestamp();
                     _batchQueue.Enqueue(pending);
                     _batchQueuedBytes += pending.PayloadBytes;
                     queued = true;
@@ -1205,7 +1211,10 @@ namespace LocalRemoteDesktop
                     long key = ((long)record.X << 48) | ((long)record.Y << 32) |
                         ((long)record.Width << 16) | (ushort)record.Height;
                     if (newest.TryGetValue(key, out uint version) && version > record.Version)
+                    {
                         records.RemoveAt(j);
+                        _mergedTiles++;
+                    }
                     else
                         newest[key] = record.Version;
                 }
@@ -1244,8 +1253,42 @@ namespace LocalRemoteDesktop
             public bool KeepLossy;
         }
 
+        // 批次按顺序解码，统计只由解码线程更新。控制端没有本机采集时也要独立输出。
+        private void RecordDisplayTimes(long queued, long started, long decoded)
+        {
+            if (queued == 0)
+                return;
+            long now = System.Diagnostics.Stopwatch.GetTimestamp();
+            long frequency = System.Diagnostics.Stopwatch.Frequency;
+            if (_batchReportStart == 0)
+                _batchReportStart = queued;
+            if (_queueTimes.Count < 4096)
+            {
+                _queueTimes.Add(started - queued);
+                _decodeTimes.Add(decoded - started);
+                _displayTimes.Add(now - decoded);
+            }
+            if (now - _batchReportStart < 5 * frequency)
+                return;
+
+            _queueTimes.Sort();
+            _decodeTimes.Sort();
+            _displayTimes.Sort();
+            int index = (int)Math.Ceiling(_queueTimes.Count * 0.95) - 1;
+            double ms = 1000.0 / frequency;
+            FrameDiagnostics.RecordEvent($"控制端分块 {_queueTimes.Count} 批，合并 {_mergedTiles} 块，" +
+                $"P95 排队={_queueTimes[index] * ms:F2}ms，解码={_decodeTimes[index] * ms:F2}ms，" +
+                $"等待及写入画布={_displayTimes[index] * ms:F2}ms");
+            _queueTimes.Clear();
+            _decodeTimes.Clear();
+            _displayTimes.Clear();
+            _mergedTiles = 0;
+            _batchReportStart = now;
+        }
+
         private void DecodeAndDisplayBatch(TileFrame tile)
         {
+            long started = System.Diagnostics.Stopwatch.GetTimestamp();
             GetIncomingSize(out int incoming_width, out int incoming_height);
             int target_width = incoming_width > 0 ? incoming_width : _remoteWidth;
             int target_height = incoming_height > 0 ? incoming_height : _remoteHeight;
@@ -1318,8 +1361,10 @@ namespace LocalRemoteDesktop
 
             // 图像写入放到 Background：鼠标/键盘（Input）和远端光标（Normal）优先于画面更新，
             // 避免高分辨率整屏刷新阻塞输入处理。
+            long decoded_at = System.Diagnostics.Stopwatch.GetTimestamp();
             Dispatcher.Invoke(() => DisplayBatch(tile, decoded, target_width, target_height),
                 System.Windows.Threading.DispatcherPriority.Background);
+            RecordDisplayTimes(tile.QueuedAt, started, decoded_at);
             if (Interlocked.Read(ref _totalDisplayed) == 1)
                 FrameDiagnostics.RecordEvent("控制端首帧已写入画布");
         }
@@ -1768,6 +1813,7 @@ namespace LocalRemoteDesktop
             internal int Count;
             internal bool IsBatch { get; private set; }
             internal int PayloadBytes { get; private set; }
+            internal long QueuedAt;
             internal TileBatchHeader BatchHeader { get; private set; }
             internal List<TileRecordInfo> BatchRecords { get; private set; }
             internal bool BatchRepair => BatchHeader != null && BatchHeader.IsRepair;

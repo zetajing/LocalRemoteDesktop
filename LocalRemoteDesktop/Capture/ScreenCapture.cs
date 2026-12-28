@@ -688,6 +688,10 @@ namespace LocalRemoteDesktop.Capture
         private void EncodeChangedTilesLocked(MemoryStream output, byte[] pixels, int width, int height,
             CaptureQualityConfig config, CaptureFrame result)
         {
+            // 在进入原生逐行比较前校验两份 BGRA 缓冲的尺寸。分块边界由当前像素网格计算。
+            if (width != _tilePixelWidth || height != _tilePixelHeight || pixels.Length < _encodedPixels.Length)
+                throw new InvalidDataException("分块对照图与当前画面尺寸不一致");
+
             _liveIndices.Clear();
             for (int index = 0; index < _tileChangedMask.Length; index++)
             {
@@ -848,17 +852,18 @@ namespace LocalRemoteDesktop.Capture
             }
         }
 
+        // Windows CRT 的 memcmp 对整行做精确比较。ref byte 只在这次同步调用期间固定数组位置。
+        [DllImport("msvcrt.dll", CallingConvention = CallingConvention.Cdecl, EntryPoint = "memcmp")]
+        private static extern int CompareBytes(ref byte current, ref byte previous, UIntPtr count);
+
         private bool HasPixelChanges(byte[] pixels, int full_width, int x, int y, int width, int height)
         {
+            var row_bytes = new UIntPtr((uint)(width * 4));
             for (int row = y; row < y + height; row++)
             {
                 int start = (row * full_width + x) * 4;
-                int end = start + width * 4;
-                for (int i = start; i < end; i++)
-                {
-                    if (pixels[i] != _encodedPixels[i])
-                        return true;
-                }
+                if (CompareBytes(ref pixels[start], ref _encodedPixels[start], row_bytes) != 0)
+                    return true;
             }
             return false;
         }

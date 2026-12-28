@@ -280,6 +280,9 @@ internal static partial class SessionTests
 
     private static void CheckWindowDrag(ClientWindow window)
     {
+        // 提前触发一次控制端耗时报告，无需等待完整的 5 秒统计周期。
+        long report_start = Stopwatch.GetTimestamp() - 6 * Stopwatch.Frequency;
+        Field(window, "_batchReportStart").SetValue(window, report_start);
         // 拖动一块窗口，旧位置必须恢复背景。每个批次只有部分区域会被之后的更新覆盖。
         lock (Field(window, "_pendingFrameLock").GetValue(window))
         {
@@ -301,6 +304,7 @@ internal static partial class SessionTests
         for (int i = 1; i < 15; i++)
             CheckBgrAt(canvas, width, i % 4 * 128, i / 4 * 128, 10, 20, 30, 0, "drag trail");
         CheckBgrAt(canvas, width, 511, 511, 50, 60, 70, 0, "drag destination");
+        Check((long)Field(window, "_batchReportStart").GetValue(window) > report_start, "missing display timing report");
         Console.WriteLine("PASS drag destination, background restoration and unchanged toolbar");
     }
 
@@ -818,6 +822,51 @@ internal static partial class SessionTests
             Check(output.Length == 0, "identical redraw must not send tiles");
             timings.Sort();
             Console.WriteLine("PASS click redraw median={0:F2}ms, tiles={1}, bytes={2}", timings[3], count, changed_bytes);
+        }
+    }
+
+    // 模拟窗口内 512×256 区域每次上下滚动 12 行，脏矩形覆盖范围大于实际变化区域。
+    private static void TestMovingRegion()
+    {
+        const int width = 1920;
+        const int height = 1080;
+        byte[] pixels = BuildEncoderTestScreen(width, height);
+        byte[] original = (byte[])pixels.Clone();
+        using (var capture = new ScreenCapture())
+        using (var output = new MemoryStream())
+        {
+            Call(capture, "ConfigureTileSession", ImageQualityMode.HighDefinition, 95, 95, 300);
+            Call(capture, "EnsureTileStateLocked", width, height, 128);
+            var config = Field(capture, "_qualityConfig").GetValue(capture);
+            var frame_type = typeof(ScreenCapture).GetNestedType("CaptureFrame", BindingFlags.NonPublic);
+            var mask = (bool[])Field(capture, "_tileChangedMask").GetValue(capture);
+            Call(capture, "EncodeTiledFullFrameLocked", output, pixels, width, height, config,
+                Activator.CreateInstance(frame_type));
+            var timings = new List<double>();
+            for (int step = 1; step <= 41; step++)
+            {
+                for (int i = 0; i < mask.Length; i++)
+                    mask[i] = i % 15 < 8 && i / 15 < 5;
+                for (int row = 0; row < 256; row++)
+                {
+                    int source_row = (row + step * 12) % 256;
+                    Buffer.BlockCopy(original, source_row * width * 4, pixels, row * width * 4, 512 * 4);
+                }
+                object frame = Activator.CreateInstance(frame_type);
+                output.SetLength(0);
+                var watch = Stopwatch.StartNew();
+                Call(capture, "EncodeChangedTilesLocked", output, pixels, width, height, config, frame);
+                timings.Add(watch.Elapsed.TotalMilliseconds);
+                var tiles = (List<ScreenCapture.TileInfo>)frame_type.GetProperty("Tiles", QUALITY_PRIVATE)
+                    .GetValue(frame, null);
+                Check(tiles.Count == 8, "moving region changed tile count");
+                foreach (var tile in tiles)
+                    Check(tile.X < 512 && tile.Y < 256 && tile.TileVersion == step + 1, "moving region coordinates");
+            }
+            CheckEncoderBytesEqual(pixels, (byte[])Field(capture, "_encodedPixels").GetValue(capture), "scroll cache");
+            timings.Sort();
+            Console.WriteLine("PASS 41 scroll steps, 8 changed / 40 marked, median={0:F2}ms P95={1:F2}ms",
+                timings[20], timings[38]);
         }
     }
 
@@ -1538,6 +1587,11 @@ internal static partial class SessionTests
             Field(runner, "_server").SetValue(runner, server);
             Field(runner, "_capture").SetValue(runner, capture);
             Field(runner, "_running").SetValue(runner, true);
+            Call(runner, "NoteViewportMotion");
+            var motion = Field(runner, "_motionUntilTicks");
+            Check((long)motion.GetValue(runner) > Stopwatch.GetTimestamp(), "missing drag priority");
+            Call(runner, "EndSessionState", "test");
+            Check((long)motion.GetValue(runner) == 0, "drag priority leaked across sessions");
             Call(runner, "NoteSendLatency", 50L);
             long pause = (long)Field(runner, "_repairPauseUntilTicks").GetValue(runner);
             Check(pause > Stopwatch.GetTimestamp(), "slow send should pause repair scheduling");

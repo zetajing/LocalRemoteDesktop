@@ -46,6 +46,14 @@ namespace LocalRemoteDesktop.Input
         }
 
         internal bool PointerBlocked { get; private set; }
+        internal bool IsDragging
+        {
+            get
+            {
+                lock (_syncRoot)
+                    return _pressedButtons.Count > 0;
+            }
+        }
         // 仅供同一输入线程记录点击区域的发送优先级，不用于注入键鼠。
         internal float PointerX { get; private set; } = float.NaN;
         internal float PointerY { get; private set; } = float.NaN;

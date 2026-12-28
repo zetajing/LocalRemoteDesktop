@@ -36,6 +36,8 @@ namespace LocalRemoteDesktop
             50L * System.Diagnostics.Stopwatch.Frequency / 1000;
         private long _nextRepairAttemptTicks;
         private long _repairPauseUntilTicks;
+        private long _motionUntilTicks;
+        private const int MotionWindowMilliseconds = 150;
         private volatile bool _running;
         private readonly object _disposeLock = new object();
         private bool _disposed;
@@ -166,7 +168,9 @@ namespace LocalRemoteDesktop
                         continue;
                     }
 
-                    if (captured.UsesTileProtocol && !captured.IsFullFrame && !captured.IsRepair)
+                    bool live = captured.UsesTileProtocol && !captured.IsFullFrame && !captured.IsRepair;
+                    bool moving = System.Diagnostics.Stopwatch.GetTimestamp() < Interlocked.Read(ref _motionUntilTicks);
+                    if (live && !moving)
                         TryAppendRepairsToLiveFrame(captured, buffer, sessionId);
 
                     var sendWatch = System.Diagnostics.Stopwatch.StartNew();
@@ -179,6 +183,9 @@ namespace LocalRemoteDesktop
 
                     FrameDiagnostics.Record(
                         captureWatch.ElapsedMilliseconds, sendWatch.ElapsedMilliseconds, captured.Tiles);
+                    // 拖动或滚轮期间先交付实时画面，再处理到期补图，避免网络发送等待 PNG 压缩。
+                    if (live && moving && buffer == null)
+                        TryScheduleRepairs(sessionId);
                     CheckQualityStateChange(sessionId);
                 }
                 catch (Exception ex)
@@ -196,14 +203,15 @@ namespace LocalRemoteDesktop
         }
 
         /// <summary>
-        /// 按 50ms 节拍尝试安排少量静止修复；实时帧排队、网络写入慢或刚切换画质时跳过，
+        /// 按 50ms 节拍尝试安排少量静止修复；已有补图排队、网络写入慢或刚切换画质时跳过，
         /// 避免后台补图抢占输入/实时画面的发送通道。
         /// </summary>
         private bool TryScheduleRepairs(long session_id)
         {
             lock (_frameQueueLock)
             {
-                if (_pendingFrame != null || _pendingQualityState != null)
+                // 实时帧可能刚入队。允许并行准备补图，完成后队列仍忙则按版本重新排队。
+                if (_pendingFrame?.IsRepair == true || _pendingQualityState != null)
                     return false;
             }
             if (!CanAttemptRepair(System.Diagnostics.Stopwatch.GetTimestamp()))
@@ -843,7 +851,12 @@ namespace LocalRemoteDesktop
                             x = BitConverter.ToSingle(frame.Payload, 0);
                             y = BitConverter.ToSingle(frame.Payload, 4);
                         }
-                        WithInputSession(session => session.MovePointer(x, y, _capture.GetCaptureBounds()));
+                        WithInputSession(session =>
+                        {
+                            session.MovePointer(x, y, _capture.GetCaptureBounds());
+                            if (!session.PointerBlocked && session.IsDragging)
+                                NoteViewportMotion();
+                        });
                         break;
 
                     case FrameType.MouseLeftDown:
@@ -869,7 +882,10 @@ namespace LocalRemoteDesktop
                             WithInputSession(session =>
                             {
                                 if (!session.PointerBlocked)
+                                {
+                                    NoteViewportMotion();
                                     InputSimulator.MouseWheel(delta);
+                                }
                             });
                         }
                         break;
@@ -963,6 +979,13 @@ namespace LocalRemoteDesktop
             FrameDiagnostics.RecordEvent($"会话画质请求 {mode} Q{quality}，实际生效：{state.Description}");
         }
 
+        private void NoteViewportMotion()
+        {
+            long until = System.Diagnostics.Stopwatch.GetTimestamp() +
+                MotionWindowMilliseconds * System.Diagnostics.Stopwatch.Frequency / 1000;
+            Interlocked.Exchange(ref _motionUntilTicks, until);
+        }
+
         private void HandleMouseDown(InputSession session, InputSession.MouseButtonKind button)
         {
             session.MouseDown(button);
@@ -997,6 +1020,7 @@ namespace LocalRemoteDesktop
                 inputSession = _inputSession;
                 _inputSession = null;
                 _clickTicks = 0;
+                Interlocked.Exchange(ref _motionUntilTicks, 0);
                 _sessionPermissions = SessionPermissions.None;
             }
 
