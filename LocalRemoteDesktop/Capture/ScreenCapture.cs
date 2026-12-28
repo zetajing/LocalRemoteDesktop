@@ -50,7 +50,7 @@ namespace LocalRemoteDesktop.Capture
 
         // 大面积重绘才并行。每个工作槽独占编码器和临时流，最多暂存 64 块，避免按整屏重复分配。
         private const int MAX_WORKERS = 4;
-        private const int PARALLEL_THRESHOLD = 12;
+        private const int PARALLEL_THRESHOLD = 4;
         private const int ENCODE_BATCH_SIZE = 64;
         private readonly int _workerCount = Math.Min(MAX_WORKERS, Math.Max(1, Environment.ProcessorCount - 1));
         private readonly TileEncoder[] _encoders = new TileEncoder[MAX_WORKERS];

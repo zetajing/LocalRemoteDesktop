@@ -431,6 +431,7 @@ internal static partial class SessionTests
             TestTileEncoderModes();
             TestDisplayLayout();
             TestClientTileBatch();
+            TestScrollBacklog();
             TestFullFrameRecovery();
             TestCursorShapeDecoder();
             TestCursorProtocol();

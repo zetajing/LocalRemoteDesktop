@@ -99,6 +99,10 @@ namespace LocalRemoteDesktop
         private byte[] _rowStagingPixels;
         private readonly Queue<TileFrame> _batchQueue = new Queue<TileFrame>();
         private int _batchQueuedBytes;
+        private int _batchesBeforeNextMerge;
+        private const int MERGE_QUEUE_THRESHOLD = 4;
+        private static readonly System.Threading.Tasks.ParallelOptions DecodeOptions =
+            new System.Threading.Tasks.ParallelOptions { MaxDegreeOfParallelism = Math.Min(3, Environment.ProcessorCount) };
         private bool _isDecodingBatch;
         private bool[] _fullFrameReceived;
         private volatile bool _hasTileBase;
@@ -1147,13 +1151,19 @@ namespace LocalRemoteDesktop
                         _isDecodingBatch = false;
                         return;
                     }
+                    if (_batchesBeforeNextMerge == 0 && _batchQueue.Count >= MERGE_QUEUE_THRESHOLD)
+                        MergeQueuedTilesLocked();
+                    if (_batchesBeforeNextMerge > 0)
+                        _batchesBeforeNextMerge--;
                     pending = _batchQueue.Dequeue();
                     _batchQueuedBytes -= pending.PayloadBytes;
                 }
 
                 try
                 {
-                    DecodeAndDisplayBatch(pending);
+                    // 被后续更新完全覆盖的批次仍通过 finally 归还接收缓冲。
+                    if (pending.BatchRecords.Count > 0)
+                        DecodeAndDisplayBatch(pending);
                 }
                 catch (Exception ex)
                 {
@@ -1168,6 +1178,40 @@ namespace LocalRemoteDesktop
                 _isDecodingBatch = false;
         }
 
+        // 只合并当前排队的这一批，避免持续滚动时一直等更新的画面而不显示。
+        // 反向扫描，同位置、同尺寸且版本更高的实时块才能替代旧块，不能整帧丢弃。
+        private void MergeQueuedTilesLocked()
+        {
+            var batches = _batchQueue.ToArray();
+            _batchesBeforeNextMerge = batches.Length;
+            var latest = batches[batches.Length - 1];
+            var newest = new Dictionary<long, uint>();
+            for (int i = batches.Length - 1; i >= 0; i--)
+            {
+                var batch = batches[i];
+                if (batch.IsFullFrame || batch.Version != latest.Version ||
+                    batch.RecoveryGeneration != latest.RecoveryGeneration ||
+                    batch.BatchHeader.TileSize != latest.BatchHeader.TileSize ||
+                    batch.BatchRecords.Count > TileBatchProtocol.MaxTilesPerBatch)
+                    break;
+                if (batch.BatchRepair)
+                    continue;
+
+                var records = batch.BatchRecords;
+                for (int j = records.Count - 1; j >= 0; j--)
+                {
+                    var record = records[j];
+                    // 协议中的 X、Y、宽、高均为 16 位无符号值。
+                    long key = ((long)record.X << 48) | ((long)record.Y << 32) |
+                        ((long)record.Width << 16) | (ushort)record.Height;
+                    if (newest.TryGetValue(key, out uint version) && version > record.Version)
+                        records.RemoveAt(j);
+                    else
+                        newest[key] = record.Version;
+                }
+            }
+        }
+
         // 调用者必须持有 _pendingFrameLock。
         private void ClearBatchQueueLocked()
         {
@@ -1177,6 +1221,7 @@ namespace LocalRemoteDesktop
                 item.Owner?.ReleaseImage();
             }
             _batchQueuedBytes = 0;
+            _batchesBeforeNextMerge = 0;
         }
 
         private void ClearBatchQueue()
@@ -1224,12 +1269,14 @@ namespace LocalRemoteDesktop
             if (_batchDecodedPixels == null || _batchDecodedPixels.Length < total_bytes)
                 _batchDecodedPixels = new byte[total_bytes];
 
+            int compressed_count = 0;
             var decoded = new List<DecodedBatchTile>(tile.BatchRecords.Count);
             int cursor = 0;
             foreach (var record in tile.BatchRecords)
             {
                 int length = checked(record.Width * record.Height * BytesPerPixel);
-                DecodeBatchRecord(tile.Owner.Payload, record, _batchDecodedPixels, cursor);
+                if (record.Encoding == TileEncoding.Png || record.Encoding == TileEncoding.Jpeg)
+                    compressed_count++;
                 decoded.Add(new DecodedBatchTile
                 {
                     X = record.X,
@@ -1242,6 +1289,20 @@ namespace LocalRemoteDesktop
                     Offset = cursor,
                 });
                 cursor += length;
+            }
+
+            // 解码器各自使用独立的流，输出区域互不重叠。整批完成后才交给 UI 和释放原始数据。
+            if (compressed_count >= 4 && DecodeOptions.MaxDegreeOfParallelism > 1)
+            {
+                System.Threading.Tasks.Parallel.For(0, decoded.Count, DecodeOptions, i =>
+                {
+                    DecodeBatchRecord(tile.Owner.Payload, tile.BatchRecords[i], _batchDecodedPixels, decoded[i].Offset);
+                });
+            }
+            else
+            {
+                for (int i = 0; i < decoded.Count; i++)
+                    DecodeBatchRecord(tile.Owner.Payload, tile.BatchRecords[i], _batchDecodedPixels, decoded[i].Offset);
             }
 
             if (_isClosing || Dispatcher.HasShutdownStarted)
@@ -1593,7 +1654,7 @@ namespace LocalRemoteDesktop
         {
             lock (_pendingFrameLock)
             {
-                // 单线程顺序解码，待处理的底图一定比失败帧新。让它先尝试恢复。
+                // 批次按顺序处理，待处理的底图一定比失败帧新。让它先尝试恢复。
                 if (_isClosing || failed.Version != _screenVersion ||
                     failed.RecoveryGeneration != _recoveryGeneration || _pendingFrame?.IsFullFrame == true)
                     return;

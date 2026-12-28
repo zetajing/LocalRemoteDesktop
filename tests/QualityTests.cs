@@ -82,16 +82,7 @@ internal static partial class SessionTests
 
     private static byte[] EncodePngBgr(byte[] bgr, int width, int height)
     {
-        var pixels = new byte[width * height * 4];
-        for (int i = 0; i < width * height; i++)
-        {
-            pixels[i * 4] = bgr[i * 3 + 2];
-            pixels[i * 4 + 1] = bgr[i * 3 + 1];
-            pixels[i * 4 + 2] = bgr[i * 3];
-            pixels[i * 4 + 3] = 255;
-        }
-        var source = BitmapSource.Create(width, height, 96, 96, PixelFormats.Bgra32, null, pixels,
-            width * 4);
+        var source = BitmapSource.Create(width, height, 96, 96, PixelFormats.Bgr24, null, bgr, width * 3);
         var encoder = new PngBitmapEncoder();
         encoder.Frames.Add(BitmapFrame.Create(source));
         using (var stream = new MemoryStream())
@@ -212,6 +203,105 @@ internal static partial class SessionTests
               Math.Abs(canvas[offset + 2] - red) <= tolerance,
             label + " color mismatch: actual=" + canvas[offset] + "," + canvas[offset + 1] + "," +
             canvas[offset + 2] + " expected=" + blue + "," + green + "," + red);
+    }
+
+    private static void TestScrollBacklog()
+    {
+        var window = new ClientWindow("127.0.0.1", 8932);
+        try
+        {
+            Call(window, "HandleScreenInfo", new ProtocolFrame(FrameType.ScreenInfo,
+                new byte[] { 0, 2, 0, 2 }));
+            var initial = new List<TestTile>();
+            for (int i = 0; i < 16; i++)
+                initial.Add(SolidTile(i % 4 * 128, i / 4 * 128, 128, 128, 0, 0, 0, 1));
+            SendTileBatchOnBackground(window, BuildTileBatch(11, 128, 1, initial));
+            WaitClientIdle(window);
+
+            // 画布顶部的工具栏只变一次，下方内容逐行平移。模拟 UI 暂时繁忙后追上最新画面。
+            var frames = new List<ProtocolFrame>();
+            byte[] expected = null;
+            for (int step = 0; step < 40; step++)
+            {
+                var tiles = new List<TestTile>();
+                uint version = (uint)step + 2;
+                if (step == 0)
+                    tiles.Add(SolidTile(0, 0, 128, 128, 77, 88, 99, version));
+                expected = new byte[128 * 128 * 3];
+                for (int row = 0; row < 128; row++)
+                {
+                    for (int col = 0; col < 128; col++)
+                    {
+                        int offset = (row * 128 + col) * 3;
+                        expected[offset] = (byte)((row + step * 5) % 251);
+                        expected[offset + 1] = (byte)col;
+                        expected[offset + 2] = 37;
+                    }
+                }
+                byte[] png = EncodePngBgr(expected, 128, 128);
+                for (int i = 1; i < 16; i++)
+                {
+                    tiles.Add(new TestTile { X = i % 4 * 128, Y = i / 4 * 128, Width = 128, Height = 128,
+                        Encoding = TileEncoding.Png, Data = png, Version = version });
+                }
+                frames.Add(new ProtocolFrame(FrameType.TileBatch, BuildTileBatch(8, 128, version, tiles)));
+            }
+            lock (Field(window, "_pendingFrameLock").GetValue(window))
+            {
+                foreach (var frame in frames)
+                    Call(window, "HandleTileBatch", frame);
+            }
+            var watch = Stopwatch.StartNew();
+            WaitClient(window, () => !(bool)Field(window, "_isDecodingBatch").GetValue(window), 5000, "scroll stall");
+            double elapsed = watch.Elapsed.TotalMilliseconds;
+            int width, height;
+            var canvas = ReadCanvas(window, out width, out height);
+            CheckBgrAt(canvas, width, 0, 0, 77, 88, 99, 0, "unique toolbar change");
+            for (int i = 1; i < 16; i++)
+            {
+                for (int row = 0; row < 128; row++)
+                {
+                    int offset = ((i / 4 * 128 + row) * width + i % 4 * 128) * 3;
+                    for (int j = 0; j < 128 * 3; j++)
+                        Check(canvas[offset + j] == expected[row * 128 * 3 + j], "stale scrolling pixels");
+                }
+            }
+            Check((long)Field(window, "_totalDisplayed").GetValue(window) == 3,
+                "scroll backlog should display only the base, unique toolbar and latest update");
+            Console.WriteLine("PASS scroll backlog 40 batches to WPF canvas {0:F2}ms, displayed={1}",
+                elapsed, Field(window, "_totalDisplayed").GetValue(window));
+            CheckWindowDrag(window);
+        }
+        finally
+        {
+            window.Close();
+        }
+    }
+
+    private static void CheckWindowDrag(ClientWindow window)
+    {
+        // 拖动一块窗口，旧位置必须恢复背景。每个批次只有部分区域会被之后的更新覆盖。
+        lock (Field(window, "_pendingFrameLock").GetValue(window))
+        {
+            for (int i = 1; i < 16; i++)
+            {
+                uint version = (uint)i + 42;
+                var tiles = new List<TestTile>();
+                if (i > 1)
+                    tiles.Add(SolidTile((i - 1) % 4 * 128, (i - 1) / 4 * 128, 128, 128, 10, 20, 30, version));
+                tiles.Add(SolidTile(i % 4 * 128, i / 4 * 128, 128, 128, 50, 60, 70, version));
+                Call(window, "HandleTileBatch", new ProtocolFrame(FrameType.TileBatch,
+                    BuildTileBatch(8, 128, version, tiles)));
+            }
+        }
+        WaitClientIdle(window);
+        int width, height;
+        var canvas = ReadCanvas(window, out width, out height);
+        CheckBgrAt(canvas, width, 0, 0, 77, 88, 99, 0, "toolbar after drag");
+        for (int i = 1; i < 15; i++)
+            CheckBgrAt(canvas, width, i % 4 * 128, i / 4 * 128, 10, 20, 30, 0, "drag trail");
+        CheckBgrAt(canvas, width, 511, 511, 50, 60, 70, 0, "drag destination");
+        Console.WriteLine("PASS drag destination, background restoration and unchanged toolbar");
     }
 
     private static void TestClientTileBatch()
