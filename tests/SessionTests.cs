@@ -57,6 +57,14 @@ internal static partial class SessionTests
             var patch = Activator.CreateInstance(tileType, 2, 1279, 719, 1, 1, new byte[0]);
             Call(window, "DisplayPixels", patch, 1, 1);
             Check(Field(window, "_canvas").GetValue(window) == canvas, "unexpected canvas reset");
+            Check(canvas.Format == PixelFormats.Bgr24, "wrong pixel format");
+            var oddPatch = Activator.CreateInstance(tileType, 2, 1277, 718, 3, 2, new byte[0]);
+            var colors = new byte[] { 0, 0, 255, 0, 255, 0, 255, 0, 0, 1, 2, 3, 4, 5, 6, 7, 8, 9 };
+            Field(window, "_decodedPixels").SetValue(window, colors);
+            Call(window, "DisplayPixels", oddPatch, 3, 2);
+            var actual = new byte[18];
+            canvas.CopyPixels(new System.Windows.Int32Rect(1277, 718, 3, 2), actual, 9, 0);
+            Check(BitConverter.ToString(actual) == BitConverter.ToString(colors), "odd stride or color corruption");
             Console.WriteLine("PASS resize, stale frame, full refresh and edge tile");
         }
         finally
@@ -82,6 +90,7 @@ internal static partial class SessionTests
                 Check(ProtocolFrame.ReadFrom(peer.GetStream()).Type == FrameType.RequestFullFrame, "missing request");
 
                 var bitmap = BitmapSource.Create(8, 8, 96, 96, PixelFormats.Bgr32, null, new byte[256], 32);
+                Field(window, "_decodedPixels").SetValue(window, new byte[4096]);
                 var encoder = new JpegBitmapEncoder();
                 encoder.Frames.Add(BitmapFrame.Create(bitmap));
                 using (var stream = new MemoryStream())
@@ -97,6 +106,8 @@ internal static partial class SessionTests
                     Thread.Sleep(5);
                 }
                 Check((long)Field(window, "_totalDisplayed").GetValue(window) == 1, "JPEG not restored");
+                Check(((byte[])Field(window, "_decodedPixels").GetValue(window)).Length == 8 * 8 * 3,
+                    "oversized buffer after resize");
                 Check((int)Field(window, "_needsFullFrame").GetValue(window) == 0, "refresh still pending");
                 Console.WriteLine("PASS corrupt JPEG, network request and WPF decode recovery");
             }
@@ -236,7 +247,7 @@ internal static partial class SessionTests
                 var caps = numbered ? new byte[] { 4, 1 } : new byte[] { 4 };
                 WriteFrame(stream, new ProtocolFrame(FrameType.SessionInfo, caps));
                 Check(SpinWait.SpinUntil(() => client.Permissions == SessionPermissions.ReceiveFiles, 2000), "caps");
-                Call(window, "SendFile", path);
+                Call(window, "QueueFileBatch", (object)new[] { path });
                 var request = ProtocolFrame.ReadFrom(stream);
                 int id = 0;
                 if (numbered)
@@ -275,6 +286,20 @@ internal static partial class SessionTests
                 Check(SpinWait.SpinUntil(() => (int)Field(window, "_activeTransferId").GetValue(window) == -1, 2000),
                     "transfer not closed");
                 Check(Field(window, "_fileReplyKind").GetValue(window).ToString() == "Completed", "not accepted");
+                // 同批第二个文件遇忙后，第三个不能继续发送。普通路径错误只跳过当前文件。
+                Call(window, "QueueFileBatch", (object)new[] { path, path, path });
+                foreach (string reason in new[] { "文件路径无效", "文件接收忙，请稍后重试" })
+                {
+                    var next = ProtocolFrame.ReadFrom(stream);
+                    int nextId = numbered ? BitConverter.ToInt32(next.Payload, 1) : 0;
+                    WriteFrame(stream, FileMessage(FrameType.FileReject, nextId, System.Text.Encoding.UTF8.GetBytes(reason)));
+                }
+                Check(SpinWait.SpinUntil(() =>
+                {
+                    var status = (string)Field(window, "_pendingStatus").GetValue(window);
+                    return status != null && status.Contains("失败 2") && status.Contains("未发送 1");
+                }, 1500), "batch failed to stop");
+                Check(!stream.DataAvailable, "unexpected retry");
                 Console.WriteLine("PASS file bytes={0}, numbered={1}", position, numbered);
             }
         }

@@ -133,7 +133,7 @@ namespace LocalRemoteDesktop.Utils
         }
 
         /// <summary>只统计首帧亮度范围，区分源图纯白与显示失败，不保存桌面像素。</summary>
-        internal static string DescribePixels(byte[] pixels, int width, int height)
+        internal static string DescribePixels(byte[] pixels, int width, int height, int bytesPerPixel = 4)
         {
             int minimum = 255;
             int maximum = 0;
@@ -143,7 +143,7 @@ namespace LocalRemoteDesktop.Utils
             {
                 for (int column = 0; column < width; column += columnStep)
                 {
-                    int offset = (row * width + column) * 4;
+                    int offset = (row * width + column) * bytesPerPixel;
                     int brightness = (pixels[offset] + pixels[offset + 1] + pixels[offset + 2]) / 3;
                     minimum = Math.Min(minimum, brightness);
                     maximum = Math.Max(maximum, brightness);

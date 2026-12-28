@@ -516,7 +516,10 @@ namespace LocalRemoteDesktop
             public readonly Queue<ProtocolFrame> Pending = new Queue<ProtocolFrame>();
             public int PendingBytes;
             public bool EndQueued;
-            public long LastProgress = System.Diagnostics.Stopwatch.GetTimestamp();
+            public readonly long RequestedAt = System.Diagnostics.Stopwatch.GetTimestamp();
+            public long LastReceived;
+            public long LastWritten;
+            public long DiskStarted;
             public bool Accepted;
             public bool Committing;
             public string AbortReason;
@@ -569,6 +572,7 @@ namespace LocalRemoteDesktop
                 else
                 {
                     file.Pending.Enqueue(frame);
+                    file.LastReceived = System.Diagnostics.Stopwatch.GetTimestamp();
                     file.PendingBytes += frame.Payload.Length;
                     file.EndQueued = frame.Type == FrameType.FileEnd;
                     Monitor.Pulse(_fileReceiveLock);
@@ -587,17 +591,32 @@ namespace LocalRemoteDesktop
                 // 文件移动已开始时结果可能不确定，不能把已保存的文件回报为失败。
                 if (file == null || file.AbortReason != null || file.Committing)
                     return;
-                long elapsed = System.Diagnostics.Stopwatch.GetTimestamp() - file.LastProgress;
-                int seconds = file.Accepted ? FileProgressTimeoutSeconds : FileOpenTimeoutSeconds;
-                if (elapsed < seconds * System.Diagnostics.Stopwatch.Frequency)
+                string reason = GetFileTimeoutReason(file, System.Diagnostics.Stopwatch.GetTimestamp());
+                if (reason == null)
                     return;
-                AbortFileLocked(file, "文件接收超时，已中止当前文件");
+                AbortFileLocked(file, reason);
             }
 
             if (file.Accepted)
                 SendTransferResult(file, false, file.AbortReason);
             else
                 RejectFileRequest(file.Session, file.Id, file.AbortReason);
+        }
+
+        private static string GetFileTimeoutReason(IncomingFile file, long now)
+        {
+            long frequency = System.Diagnostics.Stopwatch.Frequency;
+            if (!file.Accepted)
+                return now - file.RequestedAt >= FileOpenTimeoutSeconds * frequency ? "创建接收文件超时" : null;
+
+            // 数据仍在入队不能掩盖磁盘停顿。写完积压后，重新给发送端留出等待时间。
+            long limit = FileProgressTimeoutSeconds * frequency;
+            if (file.DiskStarted != 0)
+                return now - file.DiskStarted >= limit ? "磁盘写入或刷盘超时" : null;
+            long lastActivity = Math.Max(file.LastReceived, file.LastWritten);
+            if (now - lastActivity < limit)
+                return null;
+            return file.Pending.Count != 0 ? "接收队列处理超时" : "等待文件数据超时，请检查发送端或网络";
         }
 
         // 只撤销任务并清空缓存。磁盘调用返回前保留写入线程的占用状态，回执由接收线程发送一次。
@@ -719,7 +738,8 @@ namespace LocalRemoteDesktop
                         if (!_running || _incomingFile != file || file.AbortReason != null)
                             throw new InvalidDataException("文件接收已取消");
                         file.Accepted = true;
-                        file.LastProgress = System.Diagnostics.Stopwatch.GetTimestamp();
+                        file.LastReceived = System.Diagnostics.Stopwatch.GetTimestamp();
+                        file.LastWritten = file.LastReceived;
                     }
                     accepted = _server.SendForSession(file.Session, reply);
                     if (!accepted)
@@ -772,6 +792,8 @@ namespace LocalRemoteDesktop
                         throw new InvalidDataException(file.AbortReason);
                     frame = file.Pending.Dequeue();
                     file.PendingBytes -= frame.Payload.Length;
+                    // 结束帧也计时，覆盖 Flush(true) 和关闭文件的耗时。
+                    file.DiskStarted = System.Diagnostics.Stopwatch.GetTimestamp();
                 }
 
                 if (frame.Type == FrameType.FileEnd)
@@ -792,7 +814,10 @@ namespace LocalRemoteDesktop
                     throw new InvalidDataException("接收数据超过声明的文件大小");
                 stream.Write(frame.Payload, 4, length);
                 lock (_fileReceiveLock)
-                    file.LastProgress = System.Diagnostics.Stopwatch.GetTimestamp();
+                {
+                    file.LastWritten = System.Diagnostics.Stopwatch.GetTimestamp();
+                    file.DiskStarted = 0;
+                }
                 written += length;
                 nextSequence++;
             }

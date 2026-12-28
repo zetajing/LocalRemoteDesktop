@@ -121,7 +121,7 @@ internal static partial class SessionTests
             {
                 // 模拟卡住 21 秒，不需要真的等待。
                 lock (Field(runner, "_fileReceiveLock").GetValue(runner))
-                    file.GetType().GetField("LastProgress").SetValue(file,
+                    file.GetType().GetField("DiskStarted").SetValue(file,
                         Stopwatch.GetTimestamp() - 21L * Stopwatch.Frequency);
             }
             else
@@ -153,7 +153,7 @@ internal static partial class SessionTests
             disk.Resume.Dispose();
             disk.Dispose();
         }
-        Check(error is InvalidDataException && error.Message.Contains(blockSize == 0 ? "超时" : "积压"), "abort");
+        Check(error is InvalidDataException && error.Message.Contains(blockSize == 0 ? "磁盘写入" : "积压"), "abort");
     }
 
     private static void TestOpenTimeout(ServerRunner runner, NetworkStream stream, long session)
@@ -161,12 +161,27 @@ internal static partial class SessionTests
         var file = Activator.CreateInstance(typeof(ServerRunner).GetNestedType("IncomingFile",
             System.Reflection.BindingFlags.NonPublic));
         file.GetType().GetField("Session").SetValue(file, session);
-        file.GetType().GetField("LastProgress").SetValue(file,
+        file.GetType().GetField("RequestedAt").SetValue(file,
             Stopwatch.GetTimestamp() - 11L * Stopwatch.Frequency);
         Field(runner, "_incomingFile").SetValue(runner, file);
         WriteFrame(stream, new ProtocolFrame(FrameType.Heartbeat, new byte[8]));
         Check(ProtocolFrame.ReadFrom(stream).Type == FrameType.Heartbeat, "open blocked heartbeat");
         Check(ProtocolFrame.ReadFrom(stream).Type == FrameType.FileReject, "missing open timeout");
+        Call(runner, "CancelIncomingFile");
+
+        // 没有待写数据且磁盘空闲，不能将发送端停顿误报为磁盘故障。
+        file = Activator.CreateInstance(file.GetType());
+        file.GetType().GetField("Session").SetValue(file, session);
+        file.GetType().GetField("Accepted").SetValue(file, true);
+        long last = Stopwatch.GetTimestamp() - 21L * Stopwatch.Frequency;
+        file.GetType().GetField("LastReceived").SetValue(file, last);
+        file.GetType().GetField("LastWritten").SetValue(file, last);
+        Field(runner, "_incomingFile").SetValue(runner, file);
+        WriteFrame(stream, new ProtocolFrame(FrameType.Heartbeat, new byte[8]));
+        Check(ProtocolFrame.ReadFrom(stream).Type == FrameType.Heartbeat, "idle heartbeat");
+        var reply = ProtocolFrame.ReadFrom(stream);
+        Check(reply.Type == FrameType.FileTransferResult &&
+            Encoding.UTF8.GetString(reply.Payload).Contains("等待文件数据"), "wrong idle timeout");
         Call(runner, "CancelIncomingFile");
     }
 

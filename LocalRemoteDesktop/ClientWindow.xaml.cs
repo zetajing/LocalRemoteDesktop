@@ -41,6 +41,8 @@ namespace LocalRemoteDesktop
         private System.Windows.Media.Imaging.WriteableBitmap _canvas;
         private bool _isDecodingFrame;
         private byte[] _decodedPixels;
+        // JPEG 通常直接输出 Bgr24，画布使用相同格式，每个像素少一次补齐和一个字节的缓冲。
+        private const int BytesPerPixel = 3;
         private volatile bool _hasReceivedFrame;
         private int _hasReportedFrameError;
         private int _screenVersion;
@@ -456,10 +458,10 @@ namespace LocalRemoteDesktop
                     // 在流存活期间完成 CopyPixels，避免 WPF 为每帧保留一份整屏原生缓存。
                     System.Windows.Media.Imaging.BitmapCacheOption.None);
                 System.Windows.Media.Imaging.BitmapSource bitmap = decoder.Frames[0];
-                if (bitmap.Format != System.Windows.Media.PixelFormats.Bgr32)
+                if (bitmap.Format != System.Windows.Media.PixelFormats.Bgr24)
                 {
                     bitmap = new System.Windows.Media.Imaging.FormatConvertedBitmap(
-                        bitmap, System.Windows.Media.PixelFormats.Bgr32, null, 0);
+                        bitmap, System.Windows.Media.PixelFormats.Bgr24, null, 0);
                 }
 
                 width = bitmap.PixelWidth;
@@ -467,10 +469,13 @@ namespace LocalRemoteDesktop
                 if (tile.Width > 0 && (tile.Width != width || tile.Height != height))
                     throw new InvalidDataException("JPEG 尺寸与画面头不一致");
                 // 在解码线程上完成像素转换。跨线程只交付普通字节，避免 WPF 延迟解码占用 UI。
-                int length = checked(width * height * 4);
-                if (_decodedPixels == null || _decodedPixels.Length < length)
+                int stride = checked(width * BytesPerPixel);
+                int length = checked(stride * height);
+                // 降低分辨率时归还旧大数组，局部更新保持复用，避免因区域大小波动反复分配。
+                if (_decodedPixels == null || _decodedPixels.Length < length ||
+                    (tile.IsFullFrame && _decodedPixels.Length > length))
                     _decodedPixels = new byte[length];
-                bitmap.CopyPixels(_decodedPixels, width * 4, 0);
+                bitmap.CopyPixels(_decodedPixels, stride, 0);
             }
 
             if (_isClosing || Dispatcher.HasShutdownStarted)
@@ -479,7 +484,7 @@ namespace LocalRemoteDesktop
             if (!_hasReceivedFrame)
             {
                 FrameDiagnostics.RecordEvent($"控制端首帧解码 {width}x{height}，JPEG {tile.Count} 字节，" +
-                    FrameDiagnostics.DescribePixels(_decodedPixels, width, height));
+                    FrameDiagnostics.DescribePixels(_decodedPixels, width, height, BytesPerPixel));
             }
 
             // 一次只提交一帧。写入完成后才复用缓冲区，UI 忙时不积压整屏图像。
@@ -515,11 +520,11 @@ namespace LocalRemoteDesktop
             if (_canvas == null)
             {
                 _canvas = new System.Windows.Media.Imaging.WriteableBitmap(
-                    _remoteWidth, _remoteHeight, 96, 96, System.Windows.Media.PixelFormats.Bgr32, null);
+                    _remoteWidth, _remoteHeight, 96, 96, System.Windows.Media.PixelFormats.Bgr24, null);
                 RemoteImage.Source = _canvas;
             }
 
-            _canvas.WritePixels(new Int32Rect(0, 0, width, height), _decodedPixels, width * 4, tile.X, tile.Y);
+            _canvas.WritePixels(new Int32Rect(0, 0, width, height), _decodedPixels, width * BytesPerPixel, tile.X, tile.Y);
             if (isFullFrame)
             {
                 lock (_pendingFrameLock)
@@ -749,8 +754,9 @@ namespace LocalRemoteDesktop
             TimedOut
         }
 
-        private readonly BlockingCollection<FileTransferItem> _fileQueue =
-            new BlockingCollection<FileTransferItem>(256);
+        private const int MaxQueuedPaths = 256;
+        private readonly BlockingCollection<string[]> _fileQueue = new BlockingCollection<string[]>(MaxQueuedPaths);
+        private int _queuedPaths;
         private readonly CancellationTokenSource _fileTransferCancellation =
             new CancellationTokenSource();
         private int _activeTransferId = -1;
@@ -797,40 +803,95 @@ namespace LocalRemoteDesktop
             };
 
             if (dialog.ShowDialog() == true)
+                QueueFileBatch(dialog.FileNames);
+        }
+
+        private sealed class FileBatch
+        {
+            public int Completed;
+            public int Failed;
+            public int Uncertain;
+            public int Unsent;
+            public bool HasUnscannedFolders;
+            public string StopReason;
+
+            public void RecordReply(FileReplyKind reply, string message)
             {
-                foreach (var file in dialog.FileNames)
-                    SendFile(file);
+                if (reply == FileReplyKind.Completed)
+                {
+                    Completed++;
+                    return;
+                }
+
+                if (reply == FileReplyKind.TimedOut)
+                    Uncertain++;
+                else
+                    Failed++;
+
+                // 兼容旧端的文本拒绝回执。单个路径无效不影响其他文件。
+                if (reply != FileReplyKind.Rejected || message.Contains("忙") ||
+                    message.Contains("超时") || message.Contains("已有文件传输"))
+                    StopReason = message;
             }
         }
 
-        private void SendFile(string filePath)
+        private void QueueFileBatch(string[] paths)
         {
-            string relativePath = Path.GetFileName(filePath);
-            if (_isClosing || !_isConnected)
+            if (_isClosing || !_isConnected || paths.Length == 0)
                 return;
-
-            var item = new FileTransferItem
-            {
-                FilePath = filePath,
-                RelativePath = relativePath
-            };
-
             lock (_fileLifetime)
             {
                 if (_fileStopRequested || _fileWorkerExited)
                     return;
-                if (_fileQueue.TryAdd(item))
-                    SetFileStatus($"已排队: {relativePath}（队列 {_fileQueue.Count}）");
-                else
-                    SetFileStatus("文件队列已满，未加入：" + relativePath);
+                // 以一次选择或拖放为一批。仍按路径数限流，避免一批超出原有容量。
+                if (paths.Length > MaxQueuedPaths - _queuedPaths || !_fileQueue.TryAdd(paths))
+                {
+                    SetFileStatus($"文件队列容量不足，本批 {paths.Length} 项未加入");
+                    return;
+                }
+                _queuedPaths += paths.Length;
+                SetFileStatus($"本批已排队 {paths.Length} 项");
             }
+        }
+
+        private void SendBatch(string[] paths)
+        {
+            var batch = new FileBatch();
+            bool isBatch = paths.Length > 1;
+            foreach (string path in paths)
+            {
+                if (batch.StopReason != null || !_isConnected || _isClosing)
+                {
+                    batch.Unsent++;
+                    continue;
+                }
+
+                if (Directory.Exists(path))
+                {
+                    isBatch = true;
+                    SendFolder(path, batch);
+                }
+                else
+                {
+                    TransferFile(new FileTransferItem { FilePath = path, RelativePath = Path.GetFileName(path) }, batch);
+                }
+            }
+
+            if (!isBatch)
+                return;
+            string summary = $"成功 {batch.Completed}，失败 {batch.Failed}，结果不确定 {batch.Uncertain}，未发送 {batch.Unsent} 项";
+            if (batch.HasUnscannedFolders)
+                summary += "（另有目录未遍历完）";
+            if (batch.StopReason != null)
+                summary += "，已停止本批：" + batch.StopReason;
+            SetFileStatus(summary);
         }
 
         private void FileTransferLoop()
         {
             try
             {
-                foreach (var item in _fileQueue.GetConsumingEnumerable(
+                foreach (var paths in _fileQueue.GetConsumingEnumerable(
                     _fileTransferCancellation.Token))
                 {
                     if (_fileTransferCancellation.IsCancellationRequested)
@@ -838,10 +899,9 @@ namespace LocalRemoteDesktop
 
                     if (!_isConnected)
                         break;
-                    if (Directory.Exists(item.FilePath))
-                        SendFolder(item.FilePath);
-                    else
-                        TransferFile(item);
+                    lock (_fileLifetime)
+                        _queuedPaths -= paths.Length;
+                    SendBatch(paths);
                 }
             }
             catch (OperationCanceledException) when (_fileTransferCancellation.IsCancellationRequested)
@@ -867,7 +927,7 @@ namespace LocalRemoteDesktop
             }
         }
 
-        private void TransferFile(FileTransferItem item)
+        private void TransferFile(FileTransferItem item, FileBatch batch)
         {
             var requestAccepted = false;
             var endSent = false;
@@ -876,6 +936,8 @@ namespace LocalRemoteDesktop
             {
                 if (!_isConnected)
                 {
+                    batch.Unsent++;
+                    batch.StopReason = "连接已断开";
                     SetFileStatus($"发送失败: {item.RelativePath}（连接已断开）");
                     return;
                 }
@@ -897,6 +959,7 @@ namespace LocalRemoteDesktop
                 var reply = WaitForFileReply(false, 15000, out replyMessage);
                 if (reply != FileReplyKind.Accepted)
                 {
+                    batch.RecordReply(reply, ReplyText(reply, replyMessage));
                     SetFileStatus($"发送失败: {item.RelativePath}（{ReplyText(reply, replyMessage)}）");
                     return;
                 }
@@ -953,6 +1016,7 @@ namespace LocalRemoteDesktop
                 endSent = true;
 
                 reply = WaitForFileReply(true, 30000, out replyMessage);
+                batch.RecordReply(reply, ReplyText(reply, replyMessage));
                 if (reply == FileReplyKind.Completed)
                 {
                     SetFileStatus(string.IsNullOrWhiteSpace(replyMessage)
@@ -966,10 +1030,18 @@ namespace LocalRemoteDesktop
             }
             catch (OperationCanceledException) when (_fileTransferCancellation.IsCancellationRequested)
             {
-                // 正常关闭窗口。
+                batch.Uncertain++;
+                batch.StopReason = "发送已取消";
             }
             catch (Exception ex)
             {
+                if (requestAccepted)
+                {
+                    batch.Uncertain++;
+                    batch.StopReason = ex.Message;
+                }
+                else
+                    batch.Failed++;
                 SetFileStatus($"发送失败: {item.RelativePath}（{ex.Message}）");
             }
             finally
@@ -1086,7 +1158,7 @@ namespace LocalRemoteDesktop
             }));
         }
 
-        private void SendFolder(string folderPath)
+        private void SendFolder(string folderPath, FileBatch batch)
         {
             var folderName = Path.GetFileName(folderPath);
             if (string.IsNullOrEmpty(folderName)) folderName = "files";
@@ -1102,7 +1174,10 @@ namespace LocalRemoteDesktop
                     foreach (string path in Directory.EnumerateFileSystemEntries(current))
                     {
                         if (!_isConnected || _isClosing)
+                        {
+                            batch.HasUnscannedFolders = true;
                             return;
+                        }
                         var attributes = File.GetAttributes(path);
                         if ((attributes & FileAttributes.ReparsePoint) != 0)
                             continue;
@@ -1116,12 +1191,20 @@ namespace LocalRemoteDesktop
                             FilePath = path,
                             RelativePath = Path.Combine(folderName, path.Substring(folderPath.Length).TrimStart('\\')),
                             IsFolderFile = true
-                        });
+                        }, batch);
+                        if (batch.StopReason != null)
+                        {
+                            // 不为计数重新扫描可能已离线的目录。
+                            batch.HasUnscannedFolders = true;
+                            return;
+                        }
                     }
                 }
                 catch (Exception ex) when (ex is IOException || ex is UnauthorizedAccessException)
                 {
                     FrameDiagnostics.RecordEvent("目录枚举失败：" + ex.Message);
+                    batch.Failed++;
+                    batch.HasUnscannedFolders = true;
                     SetFileStatus("无法完整读取目录：" + current);
                 }
             }
@@ -1321,10 +1404,7 @@ namespace LocalRemoteDesktop
                 var files = (string[])e.Data.GetData(DataFormats.FileDrop);
                 if (files != null && files.Length > 0)
                 {
-                    foreach (var path in files)
-                    {
-                        SendFile(path);
-                    }
+                    QueueFileBatch(files);
                 }
             }
         }
