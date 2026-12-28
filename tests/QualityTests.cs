@@ -1275,6 +1275,31 @@ internal static partial class SessionTests
                 var pending_type = typeof(ServerRunner).GetNestedType("PendingFrame", BindingFlags.NonPublic);
                 object pending = Activator.CreateInstance(pending_type, QUALITY_PRIVATE, null,
                     new object[] { session, 256, 256, tiles, buffer, generation, true, true, false }, null);
+                // 模拟 GDI 在部分编码后失败，检查旧缓存、重试间隔和暂停通知。
+                var frame_type = typeof(ScreenCapture).GetNestedType("CaptureFrame", BindingFlags.NonPublic);
+                object failed = Activator.CreateInstance(frame_type);
+                var partial = (List<ScreenCapture.TileInfo>)frame_type.GetProperty("Tiles", QUALITY_PRIVATE)
+                    .GetValue(failed, null);
+                partial.Add(tile0);
+                Field(capture, "_latestPixels").SetValue(capture, raw_data);
+                Field(capture, "_tileBaseValid").SetValue(capture, true);
+                Field(capture, "_firstFrame").SetValue(capture, false);
+                Call(capture, "HandleCaptureFailureLocked", failed, new IOException("invalid handle"));
+                Check(partial.Count == 0 && (bool)frame_type.GetProperty("CaptureUnavailable", QUALITY_PRIVATE)
+                    .GetValue(failed, null), "failure returned a partial image");
+                Check(Field(capture, "_latestPixels").GetValue(capture) == null &&
+                    !(bool)Field(capture, "_tileBaseValid").GetValue(capture) &&
+                    (bool)Field(capture, "_firstFrame").GetValue(capture) &&
+                    (long)Field(capture, "_retryCaptureAt").GetValue(capture) > Stopwatch.GetTimestamp(),
+                    "capture retry state");
+                object notice = Activator.CreateInstance(pending_type, QUALITY_PRIVATE, null,
+                    new object[] { session, 0, 0, partial, new MemoryStream(), generation, true, true, false }, null);
+                Check((bool)Call(runner, "EnqueueFrame", notice, false), "enqueue capture loss");
+                var paused = ProtocolFrame.ReadFrom(stream);
+                Check(paused.Type == FrameType.ScreenInfo && BitConverter.ToInt32(paused.Payload, 0) == 0,
+                    "missing capture loss notice");
+                Console.WriteLine("PASS capture failure, retry delay and ordered pause notice");
+
                 // 模拟采集线程正在等下一帧，已编码的点击反馈必须仍能发到对端。
                 ProtocolFrame screen_info;
                 lock (Field(capture, "_captureLock").GetValue(capture))
@@ -1616,6 +1641,17 @@ internal static partial class SessionTests
                 SolidTile(128, 128, 128, 128, 10, 11, 12, 1),
             };
 
+            // 采集中断时清空画布。同一分辨率恢复时必须等完整新底图。
+            Call(window, "HandleTileBatch", new ProtocolFrame(FrameType.TileBatch,
+                BuildTileBatch(1 | 2 | 8, 128, 9, all)));
+            WaitClientIdle(window);
+            Check(Field(window, "_canvas").GetValue(window) != null, "initial capture");
+            Call(window, "HandleScreenInfo", new ProtocolFrame(FrameType.ScreenInfo, new byte[4]));
+            Check(Field(window, "_canvas").GetValue(window) == null &&
+                !(bool)Field(window, "_hasReceivedFrame").GetValue(window), "stale desktop after capture loss");
+            Call(window, "HandleScreenInfo", new ProtocolFrame(FrameType.ScreenInfo, new byte[] { 0, 1, 0, 1 }));
+            long displayed_before = (long)Field(window, "_totalDisplayed").GetValue(window);
+
             // 1. 缺最后一块的完整底图不能算完成，也不能清除补图请求。
             var missing = new List<TestTile> { all[0], all[1], all[2] };
             Call(window, "HandleTileBatch", new ProtocolFrame(FrameType.TileBatch,
@@ -1626,13 +1662,13 @@ internal static partial class SessionTests
                 "incomplete full frame cleared recovery");
             Check((bool)Field(window, "_skipPatches").GetValue(window),
                 "incomplete full frame did not block later patches");
-            Check((long)Field(window, "_totalDisplayed").GetValue(window) == 0,
-                "incomplete full frame counted as displayed");
+            Check((long)Field(window, "_totalDisplayed").GetValue(window) == displayed_before &&
+                Field(window, "_canvas").GetValue(window) == null, "incomplete full frame displayed");
 
             // 2. 完整重发后恢复。
             Call(window, "HandleTileBatch", new ProtocolFrame(FrameType.TileBatch,
                 BuildTileBatch(1 | 2 | 8, 128, 11, all)));
-            WaitClient(window, () => (long)Field(window, "_totalDisplayed").GetValue(window) == 1,
+            WaitClient(window, () => (long)Field(window, "_totalDisplayed").GetValue(window) == displayed_before + 1,
                 3000, "complete resend not displayed");
             WaitClientIdle(window);
             Check((bool)Field(window, "_hasTileBase").GetValue(window) &&
@@ -1646,11 +1682,13 @@ internal static partial class SessionTests
                 (int)Field(window, "_needsFullFrame").GetValue(window) == 1,
                 "part without start was accepted");
 
-            // 4. 多批完整底图缺少最后一块，同样不能算完成。
+            // 4. 多批完整底图缺少最后一块，已显示的完整画面不能被半帧污染。
+            var previous_canvas = Field(window, "_canvas").GetValue(window);
             var first = new List<TestTile> { all[0], all[1] };
             var second = new List<TestTile> { all[2], all[3] };
+            var changed = new List<TestTile> { SolidTile(0, 0, 128, 128, 83, 84, 85, 2), all[1] };
             Call(window, "HandleTileBatch", new ProtocolFrame(FrameType.TileBatch,
-                BuildTileBatch(1 | 2, 128, 13, first)));
+                BuildTileBatch(1 | 2, 128, 13, changed)));
             PumpClient(window, 15);
             WaitClientIdle(window);
             Call(window, "HandleTileBatch", new ProtocolFrame(FrameType.TileBatch,
@@ -1659,19 +1697,21 @@ internal static partial class SessionTests
             Check(!(bool)Field(window, "_hasTileBase").GetValue(window) &&
                 (int)Field(window, "_needsFullFrame").GetValue(window) == 1,
                 "multi-batch incomplete full frame accepted");
+            int width, height;
+            Check(previous_canvas == Field(window, "_canvas").GetValue(window), "incomplete canvas swap");
+            CheckBgrAt(ReadCanvas(window, out width, out height), width, 0, 0, 1, 2, 3, 0, "partial overwrite");
 
             Call(window, "HandleTileBatch", new ProtocolFrame(FrameType.TileBatch,
                 BuildTileBatch(1 | 2, 128, 14, first)));
             PumpClient(window, 15);
             Call(window, "HandleTileBatch", new ProtocolFrame(FrameType.TileBatch,
                 BuildTileBatch(2 | 8, 128, 14, second)));
-            WaitClient(window, () => (long)Field(window, "_totalDisplayed").GetValue(window) == 2,
+            WaitClient(window, () => (long)Field(window, "_totalDisplayed").GetValue(window) == displayed_before + 2,
                 3000, "multi-batch resend not displayed");
             WaitClientIdle(window);
             Check((bool)Field(window, "_hasTileBase").GetValue(window) &&
                 (int)Field(window, "_needsFullFrame").GetValue(window) == 0,
                 "multi-batch complete state");
-            int width, height;
             var canvas = ReadCanvas(window, out width, out height);
             CheckBgrAt(canvas, width, 200, 200, 10, 11, 12, 0, "multi-batch tile 3");
 
@@ -1690,7 +1730,7 @@ internal static partial class SessionTests
 
             Call(window, "HandleTileBatch", new ProtocolFrame(FrameType.TileBatch,
                 BuildTileBatch(1 | 2 | 8, 128, 16, all)));
-            WaitClient(window, () => (long)Field(window, "_totalDisplayed").GetValue(window) == 3,
+            WaitClient(window, () => (long)Field(window, "_totalDisplayed").GetValue(window) == displayed_before + 3,
                 3000, "recovery after corrupt full batch");
             WaitClientIdle(window);
             Check((bool)Field(window, "_hasTileBase").GetValue(window), "recovery after corrupt base");

@@ -58,7 +58,7 @@ namespace LocalRemoteDesktop.Models
 
         // ---- Tile 流加速 ----
 
-        /// <summary>屏幕信息 (Server → Client) 首次建立画布用</summary>
+        /// <summary>屏幕信息 (Server → Client) 建立画布，分块模式下 0×0 表示采集暂不可用</summary>
         ScreenInfo = 0x20,
 
         /// <summary>方块画面更新 (Server → Client) payload: [2byte X][2byte Y][2byte W][2byte H][JPEG数据]</summary>

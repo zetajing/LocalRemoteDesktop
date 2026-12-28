@@ -41,6 +41,9 @@ namespace LocalRemoteDesktop.Capture
         private DXGICapture _dxgiCapture;
         private bool _firstFrame = true;
         private bool _hasReportedGdiError;
+        private bool _needsDxgiBase;
+        private long _retryCaptureAt;
+        private const int CaptureRetryMilliseconds = 250;
         private DateTime _nextDxgiRetryUtc = DateTime.MinValue;
         private static readonly TimeSpan DxgiRetryDelay = TimeSpan.FromSeconds(5);
 
@@ -132,6 +135,7 @@ namespace LocalRemoteDesktop.Capture
             internal bool HasDesktopUpdate { get; set; }
             internal bool IsFullFrame { get; set; }
             internal bool UsesTileProtocol { get; set; }
+            internal bool CaptureUnavailable { get; set; }
             internal bool IsRepair { get; set; }
             internal int QualityGeneration { get; set; }
         }
@@ -374,6 +378,7 @@ namespace LocalRemoteDesktop.Capture
 
         private void ReleaseCaptureResourcesLocked()
         {
+            _retryCaptureAt = 0;
             _captureErrors = 0;
             PointerInDesktop = false;
             System.Threading.Volatile.Write(ref _cursorShapeSnapshot, null);
@@ -501,6 +506,9 @@ namespace LocalRemoteDesktop.Capture
                 result.UsesTileProtocol = config.UseTileProtocol;
                 result.QualityGeneration = config.Generation;
 
+                if (System.Diagnostics.Stopwatch.GetTimestamp() < _retryCaptureAt)
+                    return result;
+
                 // 1. 延迟初始化 DXGI
                 if (_dxgiCapture == null || !_dxgiCapture.Initialized)
                 {
@@ -524,7 +532,10 @@ namespace LocalRemoteDesktop.Capture
                 }
 
                 // 2. 捕获帧。dirtyRect 是本帧变化区域包围盒；空表示无法判断，按整屏处理。
-                bool acquired = _dxgiCapture.TryAcquireNextFrame(_firstFrame,
+                // 显示器拓扑或 HDR 切换也会在 DXGI 内部重建设备，旧底图随之失效。
+                if (!_dxgiCapture.HasDesktop)
+                    _needsDxgiBase = true;
+                bool acquired = _dxgiCapture.TryAcquireNextFrame(_firstFrame || _needsDxgiBase,
                     out byte[] pixels, out bool sizeChanged, out SharpDX.Mathematics.Interop.RawRectangle dirtyRect);
                 PointerInDesktop = _dxgiCapture.PointerInDesktop;
                 System.Threading.Volatile.Write(ref _cursorShapeSnapshot, _dxgiCapture.CursorShape);
@@ -532,9 +543,12 @@ namespace LocalRemoteDesktop.Capture
                 if (!acquired)
                 {
                     result.SkippedPointerUpdate = _dxgiCapture.SkippedPointerUpdate;
+                    if (!_dxgiCapture.HasDesktop)
+                        _needsDxgiBase = true;
                     // 普通静止超时不触发重建。真正失败后重新取整屏，避免漏掉变化区域。
                     if (_dxgiCapture.CaptureFailed)
                     {
+                        _needsDxgiBase = true;
                         _firstFrame = true;
                         _tileBaseValid = false;
                         if (++_captureErrors >= MaxCaptureErrors)
@@ -548,8 +562,8 @@ namespace LocalRemoteDesktop.Capture
                             Utils.FrameDiagnostics.RecordEvent("DXGI 连续采集失败，回退 GDI 并延时重试");
                         }
                     }
-                    // 静止桌面重连时 DXGI 可能只返回超时，用一次实时截图补齐底图。
-                    return _firstFrame ? FallbackCaptureFrame(output, config) : result;
+                    // GDI 补出的底图不能证明 DXGI 已恢复。新设备未出帧时继续用 GDI 比较变化。
+                    return _firstFrame || _needsDxgiBase ? FallbackCaptureFrame(output, config) : result;
                 }
 
                 try
@@ -562,6 +576,12 @@ namespace LocalRemoteDesktop.Capture
                     if (width <= 0 || height <= 0)
                         return result;
 
+                    if (_needsDxgiBase)
+                    {
+                        RequestFullFrameLocked();
+                        _needsDxgiBase = false;
+                        _hasReportedGdiError = false;
+                    }
                     bool is_full = _firstFrame || sizeChanged ||
                         dirtyRect.Right <= dirtyRect.Left || dirtyRect.Bottom <= dirtyRect.Top;
 
@@ -1116,20 +1136,28 @@ namespace LocalRemoteDesktop.Capture
             }
             catch (Exception ex)
             {
-                if (!_hasReportedGdiError)
-                    Utils.FrameDiagnostics.RecordEvent($"被控端 GDI 截图失败：{ex.Message}");
-                _hasReportedGdiError = true;
-                // 异常前可能已经编码了部分分块；清空结果并按下一帧整屏恢复，不能发送半帧。
-                result.Tiles.Clear();
-                result.IsFullFrame = false;
-                _firstFrame = true;
-                _tileBaseValid = false;
-                _latestPixels = null;
-                _latestWidth = 0;
-                _latestHeight = 0;
-                ResetTileStateLocked();
+                HandleCaptureFailureLocked(result, ex);
             }
             return result;
+        }
+
+        private void HandleCaptureFailureLocked(CaptureFrame result, Exception error)
+        {
+            if (!_hasReportedGdiError)
+                Utils.FrameDiagnostics.RecordEvent($"被控端截图失败，等待桌面恢复：{error.Message}");
+            _hasReportedGdiError = true;
+            // 丢弃半帧、旧指针和补图。保留 DXGI 的重试间隔，避免桌面不可用时反复创建设备。
+            var retry_dxgi = _nextDxgiRetryUtc;
+            ReleaseCaptureResourcesLocked();
+            _nextDxgiRetryUtc = retry_dxgi;
+            _retryCaptureAt = System.Diagnostics.Stopwatch.GetTimestamp() +
+                CaptureRetryMilliseconds * System.Diagnostics.Stopwatch.Frequency / 1000;
+            result.Tiles.Clear();
+            result.Width = 0;
+            result.Height = 0;
+            result.IsFullFrame = false;
+            result.HasDesktopUpdate = false;
+            result.CaptureUnavailable = true;
         }
 
         private void CopyBitmapToBgra(Bitmap bitmap, int width, int height)

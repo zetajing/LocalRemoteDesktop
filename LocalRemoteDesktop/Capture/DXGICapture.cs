@@ -56,6 +56,7 @@ namespace LocalRemoteDesktop.Capture
         public int Width { get; private set; }
         public int Height { get; private set; }
         internal bool CaptureFailed { get; private set; }
+        internal bool HasDesktop => _hasDesktop;
         internal bool SkippedPointerUpdate { get; private set; }
         // 本帧所有实际变化区域（脏矩形 + 移动目标矩形），供 128 分块筛选使用；数组复用。
         internal RawRectangle[] DirtyRegions => _dirtyRegions;

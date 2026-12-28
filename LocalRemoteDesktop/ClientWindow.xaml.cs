@@ -42,6 +42,7 @@ namespace LocalRemoteDesktop
         private readonly object _pendingFrameLock = new object();
         private TileFrame _pendingFrame;
         private System.Windows.Media.Imaging.WriteableBitmap _canvas;
+        private System.Windows.Media.Imaging.WriteableBitmap _fullFrameCanvas;
         private bool _isDecodingFrame;
         private byte[] _decodedPixels;
         // JPEG 通常直接输出 Bgr24，画布使用相同格式，每个像素少一次补齐和一个字节的缓冲。
@@ -1468,6 +1469,7 @@ namespace LocalRemoteDesktop
                 _remoteWidth = target_width;
                 _remoteHeight = target_height;
                 _canvas = null;
+                _fullFrameCanvas = null;
                 RemoteImage.Source = null;
                 _tileVersions = null;
                 _tileLossy = null;
@@ -1488,6 +1490,9 @@ namespace LocalRemoteDesktop
                 Array.Clear(_tileVersions, 0, _tileVersions.Length);
                 Array.Clear(_tileLossy, 0, _tileLossy.Length);
                 Array.Clear(_fullFrameReceived, 0, _fullFrameReceived.Length);
+                // 完整底图可能跨多个批次。先在独立画布拼好，避免半张新图覆盖上一帧。
+                _fullFrameCanvas = new System.Windows.Media.Imaging.WriteableBitmap(
+                    target_width, target_height, 96, 96, PixelFormats.Bgr24, null);
                 _fullFrameSequence = header.FrameSequence;
                 _fullFrameExpectedTiles = _tileColumns * _tileRows;
                 _fullFrameAppliedCount = 0;
@@ -1509,13 +1514,10 @@ namespace LocalRemoteDesktop
             else if (!_hasTileBase || _fullFrameInProgress)
                 throw new InvalidDataException("缺少完整底图");
 
-            if (_canvas == null || _canvas.PixelWidth != target_width || _canvas.PixelHeight != target_height)
-            {
-                _canvas = new System.Windows.Media.Imaging.WriteableBitmap(
-                    target_width, target_height, 96, 96, PixelFormats.Bgr24, null);
-                RemoteImage.Source = _canvas;
-                UpdateDisplayLayout();
-            }
+            var target_canvas = is_full ? _fullFrameCanvas : _canvas;
+            if (target_canvas == null || target_canvas.PixelWidth != target_width ||
+                target_canvas.PixelHeight != target_height)
+                throw new InvalidDataException("分块画布与远程分辨率不一致");
 
             int applied = 0;
             var accepted = new List<DecodedBatchTile>(decoded.Count);
@@ -1527,6 +1529,10 @@ namespace LocalRemoteDesktop
                 if (item.X % header.TileSize != 0 || item.Y % header.TileSize != 0 ||
                     item.Width > header.TileSize || item.Height > header.TileSize)
                     throw new InvalidDataException("分块未按固定尺寸对齐");
+
+                if (is_full && (item.Width != Math.Min(header.TileSize, target_width - item.X) ||
+                    item.Height != Math.Min(header.TileSize, target_height - item.Y)))
+                    throw new InvalidDataException("完整底图分块未覆盖整个网格");
 
                 int column = item.X / header.TileSize;
                 int row = item.Y / header.TileSize;
@@ -1580,7 +1586,7 @@ namespace LocalRemoteDesktop
                     // 独立发送的点击区域从解码缓冲起点直接写入，省去逐行中转复制。
                     if (next == cursor + 1 && first.Offset == 0)
                     {
-                        _canvas.WritePixels(new Int32Rect(0, 0, group_width, group_height),
+                        target_canvas.WritePixels(new Int32Rect(0, 0, group_width, group_height),
                             _batchDecodedPixels, group_width * BytesPerPixel, group_x, group_y);
                         _tileVersions[first.TileIndex] = first.Version;
                         _tileLossy[first.TileIndex] = first.KeepLossy;
@@ -1605,7 +1611,7 @@ namespace LocalRemoteDesktop
                                 row * stride + destination_x, tile_stride);
                         }
                     }
-                    _canvas.WritePixels(new Int32Rect(0, 0, group_width, group_height),
+                    target_canvas.WritePixels(new Int32Rect(0, 0, group_width, group_height),
                         _rowStagingPixels, stride, group_x, group_y);
                     for (int k = cursor; k < next; k++)
                     {
@@ -1628,16 +1634,22 @@ namespace LocalRemoteDesktop
                         _fullFrameExpectedTiles > 0 &&
                         _fullFrameAppliedCount == _fullFrameExpectedTiles;
                     _fullFrameInProgress = false;
+                    _fullFrameCanvas = null;
                     if (full_complete && tile.RecoveryGeneration == _recoveryGeneration)
                     {
                         lock (_pendingFrameLock)
                         {
+                            if (tile.Version != _screenVersion || tile.RecoveryGeneration != _recoveryGeneration)
+                                return;
                             _hasTileBase = true;
                             _skipPatches = false;
                             Interlocked.Exchange(ref _needsFullFrame, 0);
                             Interlocked.Exchange(ref _hasReportedFrameError, 0);
                             Interlocked.Exchange(ref _lastFullRequestTicks, 0);
                         }
+                        _canvas = target_canvas;
+                        RemoteImage.Source = _canvas;
+                        UpdateDisplayLayout();
                     }
                     else
                     {
@@ -1655,7 +1667,7 @@ namespace LocalRemoteDesktop
                 Interlocked.Increment(ref _displayedFrameCount);
                 Interlocked.Increment(ref _totalDisplayed);
             }
-            if (applied > 0 && !_hasReceivedFrame)
+            if (should_count && !_hasReceivedFrame)
             {
                 _hasReceivedFrame = true;
                 StatusText.Visibility = Visibility.Collapsed;
@@ -1992,10 +2004,11 @@ namespace LocalRemoteDesktop
             if (frame.Payload.Length < 4) return;
             int w = BitConverter.ToUInt16(frame.Payload, 0);
             int h = BitConverter.ToUInt16(frame.Payload, 2);
-            if (w <= 0 || h <= 0) return;
+            bool unavailable = w == 0 && h == 0;
+            if (!unavailable && (w == 0 || h == 0)) return;
 
             GetIncomingSize(out int old_width, out int old_height);
-            if (_isClosing || (w == old_width && h == old_height))
+            if (_isClosing || (!unavailable && w == old_width && h == old_height))
                 return;
 
             lock (_pendingFrameLock)
@@ -2024,12 +2037,20 @@ namespace LocalRemoteDesktop
                 _remoteWidth = w;
                 _remoteHeight = h;
                 _canvas = null;
+                _fullFrameCanvas = null;
                 RemoteImage.Source = null;
                 _tileVersions = null;
                 _tileLossy = null;
                 _fullFrameReceived = null;
                 _tileColumns = 0;
                 _tileRows = 0;
+                if (unavailable)
+                {
+                    _hasReceivedFrame = false;
+                    RemoteCursorImage.Visibility = Visibility.Collapsed;
+                    StatusText.Text = "远端桌面暂时无法采集，正在自动重试…";
+                    StatusText.Visibility = Visibility.Visible;
+                }
                 _hasTileBase = false;
                 _fullFrameInProgress = false;
                 UpdateDisplayLayout();
@@ -2134,6 +2155,7 @@ namespace LocalRemoteDesktop
                 }
                 RemoteImage.Source = null;
                 _canvas = null;
+                _fullFrameCanvas = null;
                 _tileVersions = null;
                 _tileLossy = null;
                 _fullFrameReceived = null;

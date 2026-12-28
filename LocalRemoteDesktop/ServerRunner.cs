@@ -149,6 +149,15 @@ namespace LocalRemoteDesktop
                     var captured = _capture.CaptureChangedFrame(buffer);
                     captureWatch.Stop();
 
+                    // 与画面共用发送队列，确保旧分块不会越过暂停通知。恢复后的整屏可以直接替换通知。
+                    if (captured.CaptureUnavailable && captured.UsesTileProtocol)
+                    {
+                        var notice = new PendingFrame(sessionId, 0, 0, captured.Tiles, buffer,
+                            captured.QualityGeneration, true, true, false);
+                        if (EnqueueFrame(notice, false))
+                            buffer = null;
+                        continue;
+                    }
                     if (captured.Tiles.Count == 0)
                     {
                         bool scheduled_repair = TryScheduleRepairs(sessionId);
@@ -693,6 +702,10 @@ namespace LocalRemoteDesktop
                 sentWidth = frame.Width;
                 sentHeight = frame.Height;
             }
+
+            // 0×0 仅通知一次采集暂停。下次恢复即使尺寸不变也会重新发送分辨率。
+            if (frame.Width == 0 && frame.Height == 0)
+                return;
 
             bool all_sent = frame.UseTileProtocol
                 ? SendTileBatches(frame)
