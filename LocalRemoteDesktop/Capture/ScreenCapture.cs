@@ -71,6 +71,7 @@ namespace LocalRemoteDesktop.Capture
         private bool _qualityStateChanged;
         private volatile bool _tileProtocolActive;
         private CursorShapeSnapshot _cursorShapeSnapshot;
+        internal volatile bool PointerInDesktop;
 
         /// <summary>分辨率是否在上次捕获后改变</summary>
         public bool SizeChanged { get; private set; }
@@ -366,6 +367,8 @@ namespace LocalRemoteDesktop.Capture
         private void ReleaseCaptureResourcesLocked()
         {
             _captureErrors = 0;
+            PointerInDesktop = false;
+            System.Threading.Volatile.Write(ref _cursorShapeSnapshot, null);
             _dxgiCapture?.Dispose();
             _dxgiCapture = null;
             _firstFrame = true;
@@ -517,9 +520,8 @@ namespace LocalRemoteDesktop.Capture
                 // 2. 捕获帧。dirtyRect 是本帧变化区域包围盒；空表示无法判断，按整屏处理。
                 bool acquired = _dxgiCapture.TryAcquireNextFrame(_firstFrame,
                     out byte[] pixels, out bool sizeChanged, out SharpDX.Mathematics.Interop.RawRectangle dirtyRect);
-                var cursor_shape = _dxgiCapture.CursorShape;
-                if (cursor_shape != null)
-                    System.Threading.Volatile.Write(ref _cursorShapeSnapshot, cursor_shape);
+                PointerInDesktop = _dxgiCapture.PointerInDesktop;
+                System.Threading.Volatile.Write(ref _cursorShapeSnapshot, _dxgiCapture.CursorShape);
                 Utils.FrameDiagnostics.ReportResourcesIfDue(_dxgiCapture);
                 if (!acquired)
                 {
@@ -947,6 +949,8 @@ namespace LocalRemoteDesktop.Capture
                 result.Width = width;
                 result.Height = height;
 
+                PointerInDesktop = false;
+                System.Threading.Volatile.Write(ref _cursorShapeSnapshot, null);
                 using (var bmp = new Bitmap(width, height, PixelFormat.Format32bppArgb))
                 {
                     using (var g = Graphics.FromImage(bmp))

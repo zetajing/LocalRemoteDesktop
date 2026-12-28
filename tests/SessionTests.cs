@@ -434,6 +434,9 @@ internal static partial class SessionTests
             TestCursorShapeDecoder();
             TestCursorProtocol();
             TestCursorOverlay();
+            TestPointerLayout();
+            TestPointerTargets();
+            TestPointerCommands(listener, port);
             TestCursorSender();
             TestBacklog();
             TestWorkerShutdown(listener, port);

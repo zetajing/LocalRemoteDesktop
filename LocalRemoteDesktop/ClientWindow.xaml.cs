@@ -128,6 +128,12 @@ namespace LocalRemoteDesktop
         private int _cursorRemoteY;
         private bool _cursorVisible;
         private bool _cursorReceived;
+        private bool _cursorInFrame;
+        private bool _pendingCursorInFrame;
+        private readonly System.Windows.Threading.DispatcherTimer _pointerTimer =
+            new System.Windows.Threading.DispatcherTimer { Interval = TimeSpan.FromMilliseconds(150) };
+        private double _localPointerX;
+        private double _localPointerY;
 
         public ClientWindow(string host, int port)
         {
@@ -158,12 +164,24 @@ namespace LocalRemoteDesktop
                 Interval = TimeSpan.FromSeconds(3)
             };
             _hideStatsTimer.Tick += HideStatsBar;
-            RemoteImage.LostMouseCapture += (sender, args) => ReleaseRemoteButtons();
+            _pointerTimer.Tick += (sender, args) => StopLocalPointer();
+            RemoteImage.LostMouseCapture += (sender, args) =>
+            {
+                ReleaseRemoteButtons();
+                if (!RemoteImage.IsMouseOver)
+                    StopLocalPointer();
+            };
+            RemoteImage.MouseLeave += (sender, args) =>
+            {
+                if (!RemoteImage.IsMouseCaptured)
+                    StopLocalPointer();
+            };
             Activated += (sender, args) => RemoteImage.Focus();
             Deactivated += (sender, args) =>
             {
                 ReleaseRemoteKeys();
                 ReleaseRemoteButtons();
+                StopLocalPointer();
             };
 
             _latencyWatch.Start();
@@ -306,7 +324,7 @@ namespace LocalRemoteDesktop
 
             GetDpiScale(out double dpi_x, out double dpi_y);
             bool is_fit = IsFitMode();
-            bool was_zoom = !is_fit && ViewportHost.Width > view_width + 0.5;
+            bool was_zoom = !is_fit && (Viewport.ScrollableWidth > 0 || Viewport.ScrollableHeight > 0);
             double center_x = 0.5, center_y = 0.5;
             if (was_zoom && ViewportHost.Width > 0 && ViewportHost.Height > 0)
             {
@@ -419,9 +437,9 @@ namespace LocalRemoteDesktop
         {
             if (IsFitMode() || _isClosing || StatsBar.IsMouseOver)
                 return;
-            double view_width = Viewport.ActualWidth;
-            double view_height = Viewport.ActualHeight;
-            if (ViewportHost.Width <= view_width + 0.5 && ViewportHost.Height <= view_height + 0.5)
+            double view_width = Viewport.ViewportWidth;
+            double view_height = Viewport.ViewportHeight;
+            if (Viewport.ScrollableWidth <= 0 && Viewport.ScrollableHeight <= 0)
                 return;
             Point position = e.GetPosition(Viewport);
             if (position.X < 0 || position.Y < 0 || position.X > view_width || position.Y > view_height)
@@ -450,6 +468,8 @@ namespace LocalRemoteDesktop
                 Viewport.VerticalOffset + delta_y));
             Viewport.ScrollToHorizontalOffset(offset_x);
             Viewport.ScrollToVerticalOffset(offset_y);
+            // ScrollViewer 延迟应用滚动，先完成布局再读取鼠标相对图片的位置。
+            Viewport.UpdateLayout();
         }
 
         private static bool IsWithinScrollBar(object source)
@@ -644,6 +664,14 @@ namespace LocalRemoteDesktop
         {
             var permissions = ProtocolFrame.ParseSessionInfo(frame.Payload);
             UpdateSessionStatus(permissions);
+            if ((permissions & SessionPermissions.ControlInput) == 0)
+            {
+                PostUi(() =>
+                {
+                    ReleaseRemoteButtons();
+                    StopLocalPointer();
+                });
+            }
             bool supports_tile = ProtocolFrame.SupportsTileProtocol(frame.Payload);
             _serverSupportsTileProtocol = supports_tile;
             if (!supports_tile)
@@ -856,7 +884,8 @@ namespace LocalRemoteDesktop
                 _pendingCursorX = info.X;
                 _pendingCursorY = info.Y;
                 _pendingCursorVisible = info.Visible;
-                if (shape != null)
+                _pendingCursorInFrame = info.InFrame;
+                if (shape != null || info.ResetShape)
                 {
                     _pendingCursorShape = shape;
                     _pendingCursorShapeIncluded = true;
@@ -884,8 +913,15 @@ namespace LocalRemoteDesktop
                 x = _pendingCursorX;
                 y = _pendingCursorY;
                 visible = _pendingCursorVisible;
+                _cursorInFrame = _pendingCursorInFrame;
                 shape_included = _pendingCursorShapeIncluded;
                 shape = _pendingCursorShape;
+                if (shape_included)
+                {
+                    // 位图与热点必须来自同一帧，避免接收线程在解锁后切换形状。
+                    _cursorHotspotX = _pendingCursorHotspotX;
+                    _cursorHotspotY = _pendingCursorHotspotY;
+                }
                 _pendingCursorShapeIncluded = false;
                 _cursorUpdatePosted = false;
             }
@@ -893,14 +929,19 @@ namespace LocalRemoteDesktop
             _cursorRemoteX = x;
             _cursorRemoteY = y;
             _cursorVisible = visible;
+            if (shape_included)
+                _cursorShape = shape;
             if (shape_included && shape != null)
             {
-                _cursorShape = shape;
                 _cursorShapeWidth = Math.Max(1, (int)Math.Round(shape.Width));
                 _cursorShapeHeight = Math.Max(1, (int)Math.Round(shape.Height));
-                _cursorHotspotX = _pendingCursorHotspotX;
-                _cursorHotspotY = _pendingCursorHotspotY;
             }
+            UpdateCursorOverlay();
+        }
+
+        private void StopLocalPointer()
+        {
+            _pointerTimer.Stop();
             UpdateCursorOverlay();
         }
 
@@ -908,31 +949,31 @@ namespace LocalRemoteDesktop
         {
             if (RemoteCursorImage == null || CursorLayer == null || RemoteImage == null)
                 return;
-            bool remote_cursor_active = _cursorReceived && _cursorVisible;
-            RemoteImage.Cursor = remote_cursor_active ? Cursors.None : Cursors.Arrow;
-            // 在整个视图宿主上强制隐藏本地光标，避免本地箭头与远端叠加层同时出现（双光标）。
-            // ForceCursor 使其覆盖子元素；工具栏在宿主之外，不受影响。
-            ViewportHost.ForceCursor = remote_cursor_active;
-            ViewportHost.Cursor = remote_cursor_active ? Cursors.None : Cursors.Arrow;
-            Viewport.Cursor = remote_cursor_active ? Cursors.None : Cursors.Arrow;
-            bool show = remote_cursor_active && _remoteWidth > 0 && RemoteImage.Width > 0;
+            bool has_layout = _remoteWidth > 0 && _remoteHeight > 0 &&
+                RemoteImage.Width > 0 && RemoteImage.Height > 0;
+            bool show = has_layout && _cursorReceived && _cursorVisible && !_cursorInFrame;
+            // 仅在画面上隐藏本地箭头，黑边、滚动条和工具栏保留正常指针。
+            bool hide_local = show || (has_layout && _cursorInFrame);
+            RemoteImage.Cursor = hide_local ? Cursors.None : Cursors.Arrow;
+            RemoteImage.ForceCursor = hide_local;
             RemoteCursorImage.Visibility = show ? Visibility.Visible : Visibility.Collapsed;
             if (!show)
                 return;
 
-            double scale = RemoteImage.Width / _remoteWidth;
-            if (scale <= 0 || double.IsNaN(scale) || double.IsInfinity(scale))
-                return;
+            double scale_x = RemoteImage.Width / _remoteWidth;
+            double scale_y = RemoteImage.Height / _remoteHeight;
+            double pointer_x = _pointerTimer.IsEnabled ? _localPointerX : _cursorRemoteX;
+            double pointer_y = _pointerTimer.IsEnabled ? _localPointerY : _cursorRemoteY;
             bool has_shape = _cursorShape != null;
             int cursor_width = has_shape ? _cursorShapeWidth : 21;
             int cursor_height = has_shape ? _cursorShapeHeight : 22;
             RemoteCursorImage.Source = has_shape ? _cursorShape : _defaultCursorShape;
-            RemoteCursorImage.Width = Math.Max(1, cursor_width * scale);
-            RemoteCursorImage.Height = Math.Max(1, cursor_height * scale);
+            RemoteCursorImage.Width = Math.Max(1, cursor_width * scale_x);
+            RemoteCursorImage.Height = Math.Max(1, cursor_height * scale_y);
             // 服务端发送的是光标热点（指针尖端）坐标；形状左上角 = 热点 - 形状热点偏移，
             // 否则 I 形/手型/十字等非零热点光标会整体偏移，导致鼠标位置对不上。
-            Canvas.SetLeft(RemoteCursorImage, (_cursorRemoteX - _cursorHotspotX) * scale);
-            Canvas.SetTop(RemoteCursorImage, (_cursorRemoteY - _cursorHotspotY) * scale);
+            Canvas.SetLeft(RemoteCursorImage, (pointer_x - _cursorHotspotX) * scale_x);
+            Canvas.SetTop(RemoteCursorImage, (pointer_y - _cursorHotspotY) * scale_y);
             RenderOptions.SetBitmapScalingMode(RemoteCursorImage,
                 _displayScaleKind == DisplayScaleKind.OneToOne
                     ? BitmapScalingMode.NearestNeighbor : BitmapScalingMode.HighQuality);
@@ -1316,6 +1357,8 @@ namespace LocalRemoteDesktop
                 return;
             if (_remoteWidth != target_width || _remoteHeight != target_height)
             {
+                ReleaseRemoteButtons();
+                _pointerTimer.Stop();
                 _remoteWidth = target_width;
                 _remoteHeight = target_height;
                 _canvas = null;
@@ -1785,6 +1828,8 @@ namespace LocalRemoteDesktop
                 // 首帧之前即断开时也需要执行延迟释放。
                 ReleaseRemoteKeys();
                 ReleaseRemoteButtons();
+                _pointerTimer.Stop();
+                _cursorInFrame = false;
                 _cursorReceived = false;
                 _cursorVisible = false;
                 UpdateCursorOverlay();
@@ -1855,6 +1900,8 @@ namespace LocalRemoteDesktop
             {
                 if (_isClosing || version != _screenVersion)
                     return;
+                ReleaseRemoteButtons();
+                _pointerTimer.Stop();
                 _remoteWidth = w;
                 _remoteHeight = h;
                 _canvas = null;
@@ -2545,12 +2592,29 @@ namespace LocalRemoteDesktop
             if (!CanControlInput() || _canvas == null || (!dragging && StatsBar.IsMouseOver))
                 return false;
 
+            if (!dragging && (IsWithinScrollBar(e.OriginalSource) || !RemoteImage.IsMouseOver))
+                return false;
+
             var position = e.GetPosition(RemoteImage);
             if (!TryMapPointer(position, RemoteImage.RenderSize, _remoteWidth, _remoteHeight,
                 dragging, out float x, out float y))
                 return false;
-            _client.QueueCommand(ProtocolFrame.CreateMouseMove(x, y));
+            QueuePointerMove(x, y);
             return true;
+        }
+
+        private void QueuePointerMove(float x, float y)
+        {
+            _client.QueueCommand(ProtocolFrame.CreateMouseMove(x, y));
+            // 移动时立即使用本次发送的位置。短暂停顿后，恢复显示被控端实际反馈。
+            if (_cursorReceived && _cursorVisible && !_cursorInFrame)
+            {
+                _localPointerX = x * (_remoteWidth - 1);
+                _localPointerY = y * (_remoteHeight - 1);
+                _pointerTimer.Stop();
+                _pointerTimer.Start();
+                UpdateCursorOverlay();
+            }
         }
 
         // Uniform 缩放下先去除黑边，再按实际像素映射。只有拖动越界时才吸附到画面边缘。
@@ -2564,7 +2628,10 @@ namespace LocalRemoteDesktop
             double scale = Math.Min(view.Width / width, view.Height / height);
             double pixelX = (position.X - (view.Width - width * scale) / 2) / scale;
             double pixelY = (position.Y - (view.Height - height * scale) / 2) / scale;
-            if (!dragging && (pixelX < 0 || pixelY < 0 || pixelX >= width || pixelY >= height))
+            // WPF 图层间换算可能把零坐标变成约 -1e-13，忽略远小于一个像素的舍入误差。
+            const double EDGE_TOLERANCE = 0.000001;
+            if (!dragging && (pixelX < -EDGE_TOLERANCE || pixelY < -EDGE_TOLERANCE ||
+                pixelX >= width || pixelY >= height))
                 return false;
 
             x = (float)Math.Min(1, Math.Max(0, pixelX / Math.Max(1, width - 1)));
@@ -2575,6 +2642,8 @@ namespace LocalRemoteDesktop
         protected override void OnMouseMove(MouseEventArgs e)
         {
             base.OnMouseMove(e);
+            if (!RemoteImage.IsMouseCaptured && IsWithinScrollBar(e.OriginalSource))
+                return;
             TryAutoPanViewport(e);
             if (!_remoteLeftDown && !_remoteRightDown && StatsBar.Visibility != Visibility.Visible)
             {
@@ -2590,13 +2659,6 @@ namespace LocalRemoteDesktop
             base.OnMouseDown(e);
             if (IsWithinScrollBar(e.OriginalSource))
                 return;
-            if (e.ChangedButton == MouseButton.Left && e.ClickCount == 2 && !IsFitMode() &&
-                !StatsBar.IsMouseOver)
-            {
-                e.Handled = true;
-                ApplyDisplayScaleKey("fit", true);
-                return;
-            }
             if (!_isConnected || StatsBar.IsMouseOver ||
                 (e.ChangedButton != MouseButton.Left && e.ChangedButton != MouseButton.Right))
                 return;
@@ -2613,7 +2675,12 @@ namespace LocalRemoteDesktop
             if (!RemoteImage.IsKeyboardFocused)
                 RemoteImage.Focus();
 
-            bool left = e.ChangedButton == MouseButton.Left;
+            PressRemoteButton(e.ChangedButton);
+        }
+
+        private void PressRemoteButton(MouseButton button)
+        {
+            bool left = button == MouseButton.Left;
             if (left)
                 _remoteLeftDown = true;
             else
@@ -2855,6 +2922,8 @@ namespace LocalRemoteDesktop
         private void OnClosed(object sender, EventArgs e)
         {
             _isClosing = true;
+            _pointerTimer.Stop();
+            ReleaseRemoteButtons();
             StopSessionWorkers();
             lock (_pendingFrameLock)
             {

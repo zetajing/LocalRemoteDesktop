@@ -99,10 +99,33 @@ namespace LocalRemoteDesktop.Input
         /// </summary>
         public static void MoveMouse(float normX, float normY, System.Drawing.Rectangle screenBounds)
         {
-            // 四舍五入消除归一化浮点数往返后向左上方偏移一个像素的问题。
-            int pixelX = screenBounds.X + (int)Math.Round(normX * Math.Max(screenBounds.Width - 1, 0));
-            int pixelY = screenBounds.Y + (int)Math.Round(normY * Math.Max(screenBounds.Height - 1, 0));
-            SetCursorPos(pixelX, pixelY);
+            if (!TryMoveMouse(normX, normY, screenBounds))
+                System.Diagnostics.Debug.WriteLine("[Input] 鼠标定位失败，目标未确认");
+        }
+
+        internal static bool TryMoveMouse(float normX, float normY, System.Drawing.Rectangle screenBounds)
+        {
+            if (!TryGetPointerTarget(normX, normY, screenBounds, out var target))
+                return false;
+
+            // 系统可能限制指针活动区域，成功返回后仍需核对实际坐标。
+            return SetCursorPos(target.X, target.Y) && GetCursorPos(out POINT actual) &&
+                actual.X == target.X && actual.Y == target.Y;
+        }
+
+        internal static bool TryGetPointerTarget(float normX, float normY, System.Drawing.Rectangle screenBounds,
+            out System.Drawing.Point target)
+        {
+            target = default;
+            if (screenBounds.Width <= 0 || screenBounds.Height <= 0 ||
+                float.IsNaN(normX) || float.IsNaN(normY) || normX < 0 || normY < 0 || normX > 1 || normY > 1)
+                return false;
+
+            // 先换算屏内像素，再加上显示器原点。左侧和上方副屏的原点可以为负。
+            int pixelX = screenBounds.X + (int)Math.Round(normX * (screenBounds.Width - 1));
+            int pixelY = screenBounds.Y + (int)Math.Round(normY * (screenBounds.Height - 1));
+            target = new System.Drawing.Point(pixelX, pixelY);
+            return true;
         }
 
         /// <summary>鼠标左键按下</summary>

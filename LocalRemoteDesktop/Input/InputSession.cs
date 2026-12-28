@@ -45,8 +45,20 @@ namespace LocalRemoteDesktop.Input
             InputSimulator.KeyUp(virtualKey);
         }
 
+        internal bool PointerBlocked { get; private set; }
+
+        internal void MovePointer(float x, float y, System.Drawing.Rectangle bounds)
+        {
+            bool moved = InputSimulator.TryMoveMouse(x, y, bounds);
+            if (!moved && !PointerBlocked)
+                System.Diagnostics.Debug.WriteLine("[Input] 定位失败，暂停点击和滚轮，等待下一次有效定位");
+            PointerBlocked = !moved;
+        }
+
         public void MouseDown(MouseButtonKind button)
         {
+            if (PointerBlocked)
+                return;
             lock (_syncRoot)
                 _pressedButtons.Add(button);
 
@@ -55,8 +67,12 @@ namespace LocalRemoteDesktop.Input
 
         public void MouseUp(MouseButtonKind button)
         {
+            // 定位失败也要释放已经按下的按钮，未受理的按下则不补发松开。
             lock (_syncRoot)
-                _pressedButtons.Remove(button);
+            {
+                if (!_pressedButtons.Remove(button))
+                    return;
+            }
 
             SimulateButton(button, isDown: false);
         }

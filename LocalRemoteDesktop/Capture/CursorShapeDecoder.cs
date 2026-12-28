@@ -5,7 +5,6 @@ namespace LocalRemoteDesktop.Capture
     /// <summary>解码后的光标形状快照；更新时整体替换对象，供光标线程无锁读取。</summary>
     internal sealed class CursorShapeSnapshot
     {
-        internal int Version;
         internal int Width;
         internal int Height;
         internal int HotspotX;
@@ -26,13 +25,20 @@ namespace LocalRemoteDesktop.Capture
 
         internal static byte[] Decode(int shape_type, int width, int height, int pitch, byte[] buffer, int length)
         {
+            // DXGI 单色指针的高度包含上下两块等高的 AND 和 XOR 掩码。
+            if (shape_type == SHAPE_MONOCHROME)
+            {
+                if (height % 2 != 0)
+                    return null;
+                height /= 2;
+            }
             if (buffer == null || width <= 0 || height <= 0 || width > MAX_CURSOR_DIMENSION ||
                 height > MAX_CURSOR_DIMENSION || pitch <= 0 || length <= 0 || length > buffer.Length)
                 return null;
 
             if (shape_type == SHAPE_COLOR || shape_type == SHAPE_MASKED_COLOR)
             {
-                if (pitch < width * 4 || length < pitch * height)
+                if (pitch < width * 4 || length < (long)pitch * height)
                     return null;
                 byte[] result = new byte[width * height * 4];
                 bool has_alpha = false;
@@ -80,7 +86,7 @@ namespace LocalRemoteDesktop.Capture
             if (shape_type == SHAPE_MONOCHROME)
             {
                 int row_bytes = ((width + 31) / 32) * 4;
-                if (pitch < row_bytes || length < pitch * height * 2)
+                if (pitch < row_bytes || length < (long)pitch * height * 2)
                     return null;
                 byte[] result = new byte[width * height * 4];
                 int xor_base = pitch * height;

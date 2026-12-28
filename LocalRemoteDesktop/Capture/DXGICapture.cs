@@ -61,6 +61,7 @@ namespace LocalRemoteDesktop.Capture
         internal RawRectangle[] DirtyRegions => _dirtyRegions;
         internal int DirtyRegionCount => _dirtyRegionCount;
         internal CursorShapeSnapshot CursorShape => _cursorShape;
+        internal bool PointerInDesktop { get; private set; }
         public bool Initialized { get; private set; }
         public int MonitorIndex { get; private set; }
 
@@ -289,6 +290,9 @@ namespace LocalRemoteDesktop.Capture
 
                 acquiredThisCall = true;
                 _frameAcquired = true;
+                // 普通桌面帧没有鼠标信息，沿用上一次有效的独立指针状态。
+                if (frameInfo.LastMouseUpdateTime != 0)
+                    PointerInDesktop = !frameInfo.PointerPosition.Visible;
                 TryUpdateCursorShape(frameInfo);
                 // 只有鼠标更新的通知不能用来初始化桌面底图。
                 if (resource == null || (!_hasDesktop && frameInfo.LastPresentTime == 0))
@@ -438,6 +442,8 @@ namespace LocalRemoteDesktop.Capture
                         return;
                     }
 
+                    // 使用解码后的实际高度，单色光标的原始高度包含两层掩码。
+                    height = bgra.Length / (width * 4);
                     int hotspot_x = shape_info.HotSpot.X;
                     int hotspot_y = shape_info.HotSpot.Y;
                     bool changed = _cursorShape == null || _cursorShape.Width != width ||
@@ -447,7 +453,6 @@ namespace LocalRemoteDesktop.Capture
                     {
                         _cursorShape = new CursorShapeSnapshot
                         {
-                            Version = (_cursorShape == null ? 0 : _cursorShape.Version) + 1,
                             Width = width,
                             Height = height,
                             HotspotX = hotspot_x,
@@ -843,6 +848,8 @@ namespace LocalRemoteDesktop.Capture
 
         private void ResetFallbacks()
         {
+            PointerInDesktop = false;
+            _cursorShape = null;
             _disableGpu = false;
             _gpuRetryAt = 0;
             _legacy = false;

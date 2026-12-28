@@ -31,13 +31,13 @@
                 <Image x:Name="RemoteImage"
                        Focusable="True" FocusVisualStyle="{x:Null}"
                        InputMethod.IsInputMethodEnabled="False"
-                       Stretch="None"
+                       Stretch="Uniform"
                        HorizontalAlignment="Center"
                        VerticalAlignment="Center"/>
                 <!-- 远端光标独立叠加在画面上，随画面一起缩放和滚动，不拦截鼠标事件。 -->
                 <Canvas x:Name="CursorLayer" Width="0" Height="0"
                         HorizontalAlignment="Center" VerticalAlignment="Center"
-                        IsHitTestVisible="False" ClipToBounds="False">
+                        IsHitTestVisible="False" ClipToBounds="True">
                     <Image x:Name="RemoteCursorImage" Stretch="Fill"
                            HorizontalAlignment="Left" VerticalAlignment="Top"
                            IsHitTestVisible="False" Visibility="Collapsed"/>
@@ -123,7 +123,7 @@
                                    Margin="8,0,4,0"/>
                         <ComboBox x:Name="DisplayScaleCombo" Width="98" Height="26" FontSize="12"
                                   Focusable="False" SelectionChanged="OnDisplayScaleChanged"
-                                  ToolTip="显示比例；Ctrl+滚轮缩放，双击恢复适应窗口">
+                                  ToolTip="显示比例；Ctrl+滚轮缩放，双击发送到远程桌面">
                             <ComboBoxItem Content="适应窗口" Tag="fit"/>
                             <ComboBoxItem Content="高清缩放" Tag="hd"/>
                             <ComboBoxItem Content="1:1 原始像素" Tag="1:1"/>
@@ -167,7 +167,7 @@
         <!-- 底部提示 -->
         <TextBlock x:Name="BottomHint"
                    IsHitTestVisible="False"
-                   Text="F11 切换全屏  |  Esc 退出  |  Ctrl+F 发送文件  |  Ctrl+滚轮缩放  |  双击恢复适应窗口"
+                   Text="F11 切换全屏  |  Esc 退出  |  Ctrl+F 发送文件  |  Ctrl+滚轮缩放  |  双击发送到远程桌面"
                    Foreground="#666" FontSize="13"
                    VerticalAlignment="Bottom" HorizontalAlignment="Center"
                    Margin="0,0,0,8" Panel.ZIndex="10"/>

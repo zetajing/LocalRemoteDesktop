@@ -392,7 +392,11 @@ namespace LocalRemoteDesktop.Models
             int shape_length = has_shape ? info.Width * info.Height * 4 : 0;
             var data = new byte[CursorHeaderSize + shape_length];
             data[0] = 1;
-            data[1] = (byte)((info.Visible ? 1 : 0) | (has_shape ? 2 : 0));
+            data[1] = (byte)((info.Visible && !info.InFrame ? 1 : 0) | (has_shape ? 2 : 0));
+            if (info.InFrame)
+                data[1] |= 4;
+            if (info.ResetShape && !has_shape)
+                data[1] |= 8;
             WriteUInt16(data, 2, info.X);
             WriteUInt16(data, 4, info.Y);
             if (has_shape)
@@ -426,6 +430,7 @@ namespace LocalRemoteDesktop.Models
                 Buffer.BlockCopy(payload, CursorHeaderSize, shape, 0, shape_length);
                 info = new CursorUpdateInfo
                 {
+                    InFrame = (flags & 4) != 0,
                     Visible = (flags & 1) != 0,
                     X = BitConverter.ToUInt16(payload, 2),
                     Y = BitConverter.ToUInt16(payload, 4),
@@ -441,6 +446,8 @@ namespace LocalRemoteDesktop.Models
 
             info = new CursorUpdateInfo
             {
+                ResetShape = (flags & 8) != 0,
+                InFrame = (flags & 4) != 0,
                 Visible = (flags & 1) != 0,
                 X = BitConverter.ToUInt16(payload, 2),
                 Y = BitConverter.ToUInt16(payload, 4),

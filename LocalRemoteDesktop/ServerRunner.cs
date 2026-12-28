@@ -479,7 +479,8 @@ namespace LocalRemoteDesktop
             int last_x = int.MinValue, last_y = int.MinValue;
             bool last_visible = false;
             long last_session = 0;
-            int last_shape_version = 0;
+            Capture.CursorShapeSnapshot last_shape = null;
+            bool last_in_frame = false;
             while (_cursorThreadRunning)
             {
                 try
@@ -504,30 +505,35 @@ namespace LocalRemoteDesktop
                     var bounds = _capture.GetCaptureBounds();
                     bool inside = cursor_x >= bounds.Left && cursor_x < bounds.Right &&
                         cursor_y >= bounds.Top && cursor_y < bounds.Bottom;
-                    bool visible = cursor_showing && inside;
+                    bool in_frame = cursor_showing && inside && _capture.PointerInDesktop;
+                    bool visible = cursor_showing && inside && !in_frame;
                     int relative_x = Math.Max(0, Math.Min(Math.Max(0, bounds.Width - 1),
                         cursor_x - bounds.Left));
                     int relative_y = Math.Max(0, Math.Min(Math.Max(0, bounds.Height - 1),
                         cursor_y - bounds.Top));
                     var shape = _capture.CurrentCursorShape;
                     bool new_session = last_session != session_id;
-                    bool shape_changed = shape != null && (new_session || last_shape_version != shape.Version);
+                    // 切换显示器后新设备的形状编号可能重复，直接比较不可变快照。
+                    bool shape_changed = !ReferenceEquals(last_shape, shape) || new_session;
+                    bool send_shape = shape_changed && shape != null;
                     bool position_changed = new_session || relative_x != last_x ||
-                        relative_y != last_y || visible != last_visible;
+                        relative_y != last_y || visible != last_visible || in_frame != last_in_frame;
 
                     if (position_changed || shape_changed)
                     {
                         var info = new CursorUpdateInfo
                         {
+                            InFrame = in_frame,
                             Visible = visible,
                             X = relative_x,
                             Y = relative_y,
-                            HasShape = shape_changed,
-                            Width = shape_changed ? shape.Width : 0,
-                            Height = shape_changed ? shape.Height : 0,
-                            HotspotX = shape_changed ? shape.HotspotX : 0,
-                            HotspotY = shape_changed ? shape.HotspotY : 0,
-                            ShapeBgra = shape_changed ? shape.Bgra : null,
+                            ResetShape = shape_changed && shape == null,
+                            HasShape = send_shape,
+                            Width = send_shape ? shape.Width : 0,
+                            Height = send_shape ? shape.Height : 0,
+                            HotspotX = send_shape ? shape.HotspotX : 0,
+                            HotspotY = send_shape ? shape.HotspotY : 0,
+                            ShapeBgra = send_shape ? shape.Bgra : null,
                         };
                         var frame = ProtocolFrame.CreateCursorUpdate(info);
                         // 发送锁被图像批次占用时立即放弃，下次轮询发送最新位置，不阻塞光标线程。
@@ -537,8 +543,8 @@ namespace LocalRemoteDesktop
                             last_x = relative_x;
                             last_y = relative_y;
                             last_visible = visible;
-                            if (shape_changed)
-                                last_shape_version = shape.Version;
+                            last_in_frame = in_frame;
+                            last_shape = shape;
                         }
                     }
                 }
@@ -791,13 +797,15 @@ namespace LocalRemoteDesktop
                 switch (frame.Type)
                 {
                     case FrameType.MouseMove:
-                        if (frame.Payload.Length >= 8 && HasPermission(SessionPermissions.ControlInput))
+                        // 不完整的坐标同样作定位失败处理，防止下一次点击沿用旧位置。
+                        float x = float.NaN;
+                        float y = float.NaN;
+                        if (frame.Payload.Length == 8)
                         {
-                            var x = BitConverter.ToSingle(frame.Payload, 0);
-                            var y = BitConverter.ToSingle(frame.Payload, 4);
-                            // 必须用采集所用的显示器边界，否则非主屏会话光标会偏到主屏。
-                            InputSimulator.MoveMouse(x, y, _capture.GetCaptureBounds());
+                            x = BitConverter.ToSingle(frame.Payload, 0);
+                            y = BitConverter.ToSingle(frame.Payload, 4);
                         }
+                        WithInputSession(session => session.MovePointer(x, y, _capture.GetCaptureBounds()));
                         break;
 
                     case FrameType.MouseLeftDown:
@@ -817,10 +825,14 @@ namespace LocalRemoteDesktop
                         break;
 
                     case FrameType.MouseWheel:
-                        if (frame.Payload.Length >= 4 && HasPermission(SessionPermissions.ControlInput))
+                        if (frame.Payload.Length >= 4)
                         {
                             var delta = BitConverter.ToInt32(frame.Payload, 0);
-                            InputSimulator.MouseWheel(delta);
+                            WithInputSession(session =>
+                            {
+                                if (!session.PointerBlocked)
+                                    InputSimulator.MouseWheel(delta);
+                            });
                         }
                         break;
 

@@ -34,20 +34,22 @@ namespace LocalRemoteDesktop.Capture
         private static extern int ShowCursor(bool show);
 
         /// <summary>
-        /// GDI 截图会把系统光标烤进位图，与客户端光标叠加层形成双光标。
-        /// 截图期间临时隐藏光标，结束后立即恢复（DXGI 采集本身不含光标，无需此操作）。
+        /// 临时调整调用线程的光标显示计数。无论返回值正负，每次减少都必须配对恢复。
         /// </summary>
         internal sealed class GdiCursorSuppressor : IDisposable
         {
-            private bool _hidden;
+            private bool _needsRestore;
             public GdiCursorSuppressor()
             {
-                _hidden = ShowCursor(false) < 0;
+                ShowCursor(false);
+                _needsRestore = true;
             }
             public void Dispose()
             {
-                if (_hidden)
-                    ShowCursor(true);
+                if (!_needsRestore)
+                    return;
+                ShowCursor(true);
+                _needsRestore = false;
             }
         }
 
