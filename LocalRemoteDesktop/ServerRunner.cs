@@ -43,6 +43,10 @@ namespace LocalRemoteDesktop
         private readonly object _sessionLock = new object();
         private SessionPermissions _sessionPermissions = SessionPermissions.None;
         private InputSession _inputSession;
+        private long _clickTicks;
+        private float _clickX;
+        private float _clickY;
+        private const int CLICK_PRIORITY_MS = 250;
 
         public void Start(int port, int jpegQuality = 80, int monitorIndex = 0,
             int highJpegQuality = ScreenCapture.DefaultHighJpegQuality,
@@ -325,6 +329,7 @@ namespace LocalRemoteDesktop
             internal bool UseTileProtocol { get; }
             internal bool IsFullFrame { get; }
             internal bool IsRepair { get; }
+            internal bool HasClickTile { get; set; }
 
             internal MemoryStream Buffer { get; }
 
@@ -367,6 +372,9 @@ namespace LocalRemoteDesktop
         /// </summary>
         private bool EnqueueFrame(PendingFrame frame, bool isRepair)
         {
+            if (frame.UseTileProtocol && !frame.IsFullFrame && !isRepair && frame.Tiles.Count > 1)
+                PrioritizeClickTile(frame);
+
             PendingFrame dropped_repair = null;
             bool accepted = false;
             lock (_frameQueueLock)
@@ -379,6 +387,33 @@ namespace LocalRemoteDesktop
             if (dropped_repair != null)
                 _capture.RequeueRepairs(dropped_repair.Tiles);
             return accepted;
+        }
+
+        // 只调整同一帧内的发送顺序。底图、修复块和跨帧顺序保持不变。
+        private void PrioritizeClickTile(PendingFrame frame)
+        {
+            int x, y;
+            lock (_sessionLock)
+            {
+                long elapsed = System.Diagnostics.Stopwatch.GetTimestamp() - _clickTicks;
+                if (_clickTicks == 0 || elapsed > CLICK_PRIORITY_MS * System.Diagnostics.Stopwatch.Frequency / 1000)
+                    return;
+                x = (int)Math.Round(_clickX * (frame.Width - 1));
+                y = (int)Math.Round(_clickY * (frame.Height - 1));
+            }
+
+            for (int i = 0; i < frame.Tiles.Count; i++)
+            {
+                var tile = frame.Tiles[i];
+                if (tile.IsRepair || x < tile.X || x >= tile.X + tile.Width ||
+                    y < tile.Y || y >= tile.Y + tile.Height)
+                    continue;
+
+                frame.Tiles[i] = frame.Tiles[0];
+                frame.Tiles[0] = tile;
+                frame.HasClickTile = true;
+                return;
+            }
         }
 
         private bool EnqueueFrameLocked(PendingFrame frame, bool isRepair, ref PendingFrame dropped_repair)
@@ -697,7 +732,9 @@ namespace LocalRemoteDesktop
                 int payload_length = TileBatchProtocol.HeaderSize;
                 int batch_count = 0;
                 bool batch_repair = frame.Tiles[index].IsRepair;
-                while (index < tile_count && batch_count < TileBatchProtocol.MaxTilesPerBatch)
+                // 点击处单独发出，控制端可立即解码显示，无需等其余分块到齐。
+                int batch_limit = frame.HasClickTile && index == 0 ? 1 : TileBatchProtocol.MaxTilesPerBatch;
+                while (index < tile_count && batch_count < batch_limit)
                 {
                     var candidate = frame.Tiles[index];
                     if (candidate.IsRepair != batch_repair)
@@ -711,8 +748,9 @@ namespace LocalRemoteDesktop
                     index++;
                 }
 
-                if (_batchBuffer.Length < payload_length)
-                    _batchBuffer = new byte[Math.Max(payload_length, 128 * 1024)];
+                const int header_offset = ProtocolFrame.WireHeaderSize;
+                if (_batchBuffer.Length < header_offset + payload_length)
+                    _batchBuffer = new byte[header_offset + TileBatchProtocol.MaxBatchPayloadBytes];
 
                 byte flags = 0;
                 if (frame.IsFullFrame)
@@ -726,9 +764,9 @@ namespace LocalRemoteDesktop
                 if (index >= tile_count)
                     flags |= TileBatchProtocol.FlagLastBatch;
 
-                TileBatchProtocol.WriteHeader(_batchBuffer, 0, flags, ScreenCapture.TileSize,
+                TileBatchProtocol.WriteHeader(_batchBuffer, header_offset, flags, ScreenCapture.TileSize,
                     sequence, batch_count);
-                int cursor = TileBatchProtocol.HeaderSize;
+                int cursor = header_offset + TileBatchProtocol.HeaderSize;
                 for (int i = batch_start; i < batch_start + batch_count; i++)
                 {
                     var tile = frame.Tiles[i];
@@ -748,7 +786,7 @@ namespace LocalRemoteDesktop
                     cursor += tile.JpegLength;
                 }
 
-                var batch_frame = new ProtocolFrame(FrameType.TileBatch, _batchBuffer, 0, cursor);
+                var batch_frame = new ProtocolFrame(FrameType.TileBatch, _batchBuffer, header_offset, payload_length);
                 var watch = System.Diagnostics.Stopwatch.StartNew();
                 if (!_server.SendForSession(frame.SessionId, batch_frame))
                     return false;
@@ -809,7 +847,7 @@ namespace LocalRemoteDesktop
                         break;
 
                     case FrameType.MouseLeftDown:
-                        WithInputSession(session => session.MouseDown(InputSession.MouseButtonKind.Left));
+                        WithInputSession(session => HandleMouseDown(session, InputSession.MouseButtonKind.Left));
                         break;
 
                     case FrameType.MouseLeftUp:
@@ -817,7 +855,7 @@ namespace LocalRemoteDesktop
                         break;
 
                     case FrameType.MouseRightDown:
-                        WithInputSession(session => session.MouseDown(InputSession.MouseButtonKind.Right));
+                        WithInputSession(session => HandleMouseDown(session, InputSession.MouseButtonKind.Right));
                         break;
 
                     case FrameType.MouseRightUp:
@@ -925,6 +963,22 @@ namespace LocalRemoteDesktop
             FrameDiagnostics.RecordEvent($"会话画质请求 {mode} Q{quality}，实际生效：{state.Description}");
         }
 
+        private void HandleMouseDown(InputSession session, InputSession.MouseButtonKind button)
+        {
+            session.MouseDown(button);
+            if (session.PointerBlocked || float.IsNaN(session.PointerX) || float.IsNaN(session.PointerY))
+                return;
+
+            lock (_sessionLock)
+            {
+                if (_inputSession != session)
+                    return;
+                _clickX = session.PointerX;
+                _clickY = session.PointerY;
+                _clickTicks = System.Diagnostics.Stopwatch.GetTimestamp();
+            }
+        }
+
         private bool HasPermission(SessionPermissions permission)
         {
             lock (_sessionLock)
@@ -942,6 +996,7 @@ namespace LocalRemoteDesktop
             {
                 inputSession = _inputSession;
                 _inputSession = null;
+                _clickTicks = 0;
                 _sessionPermissions = SessionPermissions.None;
             }
 

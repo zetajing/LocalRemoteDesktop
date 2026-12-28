@@ -1471,6 +1471,18 @@ namespace LocalRemoteDesktop
                         next++;
                     }
 
+                    // 独立发送的点击区域从解码缓冲起点直接写入，省去逐行中转复制。
+                    if (next == cursor + 1 && first.Offset == 0)
+                    {
+                        _canvas.WritePixels(new Int32Rect(0, 0, group_width, group_height),
+                            _batchDecodedPixels, group_width * BytesPerPixel, group_x, group_y);
+                        _tileVersions[first.TileIndex] = first.Version;
+                        _tileLossy[first.TileIndex] = first.KeepLossy;
+                        applied++;
+                        cursor = next;
+                        continue;
+                    }
+
                     int stride = checked(group_width * BytesPerPixel);
                     int total_bytes = checked(stride * group_height);
                     if (_rowStagingPixels == null || _rowStagingPixels.Length < total_bytes)

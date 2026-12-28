@@ -4,6 +4,7 @@ using System.Drawing;
 using System.Drawing.Imaging;
 using System.IO;
 using System.Runtime.InteropServices;
+using System.Threading.Tasks;
 using LocalRemoteDesktop.Models;
 
 namespace LocalRemoteDesktop.Capture
@@ -46,6 +47,16 @@ namespace LocalRemoteDesktop.Capture
         private ImageCodecInfo _jpegEncoder;
         private EncoderParameters _encoderParams;
         private readonly TileEncoder _tileEncoder;
+
+        // 大面积重绘才并行。每个工作槽独占编码器和临时流，最多暂存 64 块，避免按整屏重复分配。
+        private const int MAX_WORKERS = 4;
+        private const int PARALLEL_THRESHOLD = 12;
+        private const int ENCODE_BATCH_SIZE = 64;
+        private readonly int _workerCount = Math.Min(MAX_WORKERS, Math.Max(1, Environment.ProcessorCount - 1));
+        private readonly TileEncoder[] _encoders = new TileEncoder[MAX_WORKERS];
+        private readonly MemoryStream[] _workerStreams = new MemoryStream[MAX_WORKERS];
+        private readonly TileInfo[] _batchTiles = new TileInfo[ENCODE_BATCH_SIZE];
+        private readonly List<int> _liveIndices = new List<int>();
 
         // 最近一次成功采集的整屏 BGRA 像素。静止修复直接读取它，不再重新截屏。
         private byte[] _latestPixels;
@@ -356,6 +367,7 @@ namespace LocalRemoteDesktop.Capture
             {
                 ReleaseCaptureResourcesLocked();
                 ReleaseTileArraysLocked();
+                ReleaseWorkerBuffers();
                 _gdiPixels = null;
             }
         }
@@ -662,22 +674,10 @@ namespace LocalRemoteDesktop.Capture
         private void EncodeTiledFullFrameLocked(MemoryStream output, byte[] pixels, int width, int height,
             CaptureQualityConfig config, CaptureFrame result)
         {
-            int count = _tileColumns * _tileRows;
-            long now = System.Diagnostics.Stopwatch.GetTimestamp();
-            for (int index = 0; index < count; index++)
-            {
-                int x, y, tile_width, tile_height;
-                GetTileBounds(index, config.TileSize, out x, out y, out tile_width, out tile_height);
-                uint version = ++_tileVersions[index];
-                _tileLastChangedTicks[index] = now;
-                _tileIsQueued[index] = false;
-
-                var tile = EncodeTileLocked(output, pixels, width, x, y, tile_width, tile_height,
-                    config, false, version, out bool is_lossy);
-                _tileLastEncoding[index] = tile.Encoding;
-                _tileNeedsLosslessRefresh[index] = is_lossy && config.Mode != ImageQualityMode.Lossless;
-                result.Tiles.Add(tile);
-            }
+            _liveIndices.Clear();
+            for (int index = 0; index < _tileVersions.Length; index++)
+                _liveIndices.Add(index);
+            EncodeLiveTilesLocked(output, pixels, width, config, result);
             Buffer.BlockCopy(pixels, 0, _encodedPixels, 0, _encodedPixels.Length);
             result.IsFullFrame = true;
             _tileBaseValid = true;
@@ -688,36 +688,141 @@ namespace LocalRemoteDesktop.Capture
         private void EncodeChangedTilesLocked(MemoryStream output, byte[] pixels, int width, int height,
             CaptureQualityConfig config, CaptureFrame result)
         {
-            int count = _tileColumns * _tileRows;
-            long now = System.Diagnostics.Stopwatch.GetTimestamp();
-            bool any = false;
-            for (int index = 0; index < count; index++)
+            _liveIndices.Clear();
+            for (int index = 0; index < _tileChangedMask.Length; index++)
             {
                 if (!_tileChangedMask[index])
                     continue;
                 GetTileBounds(index, config.TileSize, out int x, out int y, out int tile_width, out int tile_height);
-                // DXGI 的脏矩形可能包含大量未变化的文字，跳过时保留旧版本和静止修复计时。
-                if (!HasPixelChanges(pixels, width, x, y, tile_width, tile_height))
-                    continue;
-                uint version = ++_tileVersions[index];
-                _tileLastChangedTicks[index] = now;
-                _tileIsQueued[index] = false;
-
-                var tile = EncodeTileLocked(output, pixels, width, x, y, tile_width, tile_height,
-                    config, false, version, out bool is_lossy);
-                _tileLastEncoding[index] = tile.Encoding;
-                _tileNeedsLosslessRefresh[index] = is_lossy && config.Mode != ImageQualityMode.Lossless;
-                result.Tiles.Add(tile);
-                for (int row = y; row < y + tile_height; row++)
-                {
-                    int offset = (row * width + x) * 4;
-                    Buffer.BlockCopy(pixels, offset, _encodedPixels, offset, tile_width * 4);
-                }
-                any = true;
+                if (HasPixelChanges(pixels, width, x, y, tile_width, tile_height))
+                    _liveIndices.Add(index);
             }
-            result.IsFullFrame = false;
-            if (any)
-                _firstFrame = false;
+            if (_liveIndices.Count == 0)
+                return;
+
+            EncodeLiveTilesLocked(output, pixels, width, config, result);
+            if (_liveIndices.Count == _tileVersions.Length)
+            {
+                // 大范围切换窗口时一次更新整张对照图，避免逐块逐行拷贝。
+                Buffer.BlockCopy(pixels, 0, _encodedPixels, 0, _encodedPixels.Length);
+                return;
+            }
+            foreach (var tile in result.Tiles)
+            {
+                for (int row = tile.Y; row < tile.Y + tile.Height; row++)
+                {
+                    int offset = (row * width + tile.X) * 4;
+                    Buffer.BlockCopy(pixels, offset, _encodedPixels, offset, tile.Width * 4);
+                }
+            }
+        }
+
+        private void EncodeLiveTilesLocked(MemoryStream output, byte[] pixels, int width,
+            CaptureQualityConfig config, CaptureFrame result)
+        {
+            long now = System.Diagnostics.Stopwatch.GetTimestamp();
+            var primary = GetCaptureEncoder();
+            bool can_parallelize = primary != _tileEncoder && _workerCount > 1 &&
+                _liveIndices.Count >= PARALLEL_THRESHOLD && PrepareWorkerBuffers();
+
+            for (int start = 0; start < _liveIndices.Count; start += ENCODE_BATCH_SIZE)
+            {
+                int count = Math.Min(ENCODE_BATCH_SIZE, _liveIndices.Count - start);
+                if (can_parallelize)
+                    EncodeBatchInParallel(start, count, pixels, width, config);
+
+                for (int slot = 0; slot < count; slot++)
+                {
+                    int index = _liveIndices[start + slot];
+                    TileInfo tile;
+                    if (can_parallelize)
+                    {
+                        tile = _batchTiles[slot];
+                        _batchTiles[slot] = null;
+                        int offset = (int)output.Position;
+                        output.Write(tile.JpegData, tile.DataOffset, tile.JpegLength);
+                        tile.DataOffset = offset;
+                        tile.JpegData = output.GetBuffer();
+                    }
+                    else
+                    {
+                        tile = EncodeLiveTile(primary, output, pixels, width, config, index);
+                    }
+                    ObserveEncodingFallback(tile, config);
+                    _tileVersions[index] = tile.TileVersion;
+                    _tileLastChangedTicks[index] = now;
+                    _tileIsQueued[index] = false;
+                    _tileLastEncoding[index] = tile.Encoding;
+                    _tileNeedsLosslessRefresh[index] = tile.IsLossy && config.Mode != ImageQualityMode.Lossless;
+                    result.Tiles.Add(tile);
+                }
+            }
+        }
+
+        private TileInfo EncodeLiveTile(TileEncoder encoder, MemoryStream stream, byte[] pixels, int width,
+            CaptureQualityConfig config, int index)
+        {
+            GetTileBounds(index, config.TileSize, out int x, out int y, out int tile_width, out int tile_height);
+            return encoder.EncodeTile(pixels, width, x, y, tile_width, tile_height, config.Mode,
+                config.JpegQuality, config.HighJpegQuality, false, _tileVersions[index] + 1, stream, out _, out _);
+        }
+
+        private void EncodeBatchInParallel(int start, int count, byte[] pixels, int width, CaptureQualityConfig config)
+        {
+            // 同一工作槽不并发使用。全部完成后采集线程再按原顺序提交版本和像素。
+            Parallel.For(0, _workerCount, worker =>
+            {
+                MemoryStream stream = _workerStreams[worker];
+                stream.SetLength(0);
+                for (int slot = worker; slot < count; slot += _workerCount)
+                {
+                    int index = _liveIndices[start + slot];
+                    _batchTiles[slot] = EncodeLiveTile(_encoders[worker], stream, pixels, width, config, index);
+                }
+            });
+        }
+
+        private TileEncoder GetCaptureEncoder()
+        {
+            // UI 创建的 WIC 对象跨 STA/MTA 调用会拖慢每个分块。采集线程首次使用时在 MTA 内创建。
+            if (System.Threading.Thread.CurrentThread.GetApartmentState() != System.Threading.ApartmentState.MTA)
+                return _tileEncoder;
+            if (_encoders[0] == null)
+                _encoders[0] = new TileEncoder(new ImageEncoder());
+            return HasSameCapabilities(_encoders[0]) ? _encoders[0] : _tileEncoder;
+        }
+
+        private bool HasSameCapabilities(TileEncoder encoder)
+        {
+            return encoder.ImageEncoder.IsJpeg444Supported == _tileEncoder.ImageEncoder.IsJpeg444Supported &&
+                encoder.ImageEncoder.IsWicAvailable == _tileEncoder.ImageEncoder.IsWicAvailable;
+        }
+
+        private bool PrepareWorkerBuffers()
+        {
+            for (int i = 0; i < _workerCount; i++)
+            {
+                if (_encoders[i] == null)
+                    _encoders[i] = new TileEncoder(new ImageEncoder());
+                // 各编码器能力必须一致，否则整帧沿用原编码器，避免不同分块使用不同色度采样。
+                if (!HasSameCapabilities(_encoders[i]))
+                    return false;
+                if (_workerStreams[i] == null)
+                    _workerStreams[i] = new MemoryStream();
+            }
+            return true;
+        }
+
+        private void ReleaseWorkerBuffers()
+        {
+            Array.Clear(_batchTiles, 0, _batchTiles.Length);
+            for (int i = 0; i < _workerCount; i++)
+            {
+                _workerStreams[i]?.Dispose();
+                _workerStreams[i] = null;
+                _encoders[i]?.Dispose();
+                _encoders[i] = null;
+            }
         }
 
         private void GetTileBounds(int index, int tile_size, out int x, out int y,
@@ -731,22 +836,16 @@ namespace LocalRemoteDesktop.Capture
             height = Math.Min(tile_size, _tilePixelHeight - y);
         }
 
-        private TileInfo EncodeTileLocked(MemoryStream output, byte[] pixels, int full_width,
-            int x, int y, int width, int height, CaptureQualityConfig config, bool is_repair,
-            uint version, out bool is_lossy)
+        private void ObserveEncodingFallback(TileInfo tile, CaptureQualityConfig config)
         {
-            var tile = _tileEncoder.EncodeTile(pixels, full_width, x, y, width, height,
-                config.Mode, config.JpegQuality, config.HighJpegQuality, is_repair, version,
-                output, out is_lossy, out _);
             // 探测通过但运行期 WIC 4:4:4 编码失败并回退 4:2:0 时，标记画质状态需要更新。
             if (tile.IsLossy && !tile.Actual444 && _tileEncoder.ImageEncoder.IsJpeg444Supported &&
-                (config.Mode == ImageQualityMode.HighDefinition || is_repair) &&
+                (config.Mode == ImageQualityMode.HighDefinition || tile.IsRepair) &&
                 !_observedJpeg444Fallback)
             {
                 _observedJpeg444Fallback = true;
                 _qualityStateChanged = true;
             }
-            return tile;
         }
 
         private bool HasPixelChanges(byte[] pixels, int full_width, int x, int y, int width, int height)
@@ -836,9 +935,10 @@ namespace LocalRemoteDesktop.Capture
                     GetTileBounds(index, config.TileSize, out x, out y, out width, out height);
                     try
                     {
-                        var tile = EncodeTileLocked(output, _latestPixels, _latestWidth, x, y, width, height,
-                            config, true, _tileVersions[index], out bool is_lossy);
-                        tile.IsRepair = true;
+                        var tile = GetCaptureEncoder().EncodeTile(_latestPixels, _latestWidth, x, y, width, height,
+                            config.Mode, config.JpegQuality, config.HighJpegQuality, true,
+                            _tileVersions[index], output, out _, out _);
+                        ObserveEncodingFallback(tile, config);
                         _tileIsQueued[index] = true;
                         _tileNeedsLosslessRefresh[index] = false;
                         _tileLastEncoding[index] = tile.Encoding;
@@ -1102,6 +1202,7 @@ namespace LocalRemoteDesktop.Capture
                 _disposed = true;
                 _dxgiCapture?.Dispose();
                 _dxgiCapture = null;
+                ReleaseWorkerBuffers();
                 _tileEncoder.Dispose();
                 _encoderParams?.Dispose();
                 _encoderParams = null;

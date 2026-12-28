@@ -54,6 +54,7 @@ namespace LocalRemoteDesktop.Models
 
         // 区域坐标 X、Y 和宽高各占 2 字节。旧版整屏 JPEG 没有这段头。
         internal const int TileHeaderSize = 8;
+        internal const int WireHeaderSize = 5;
 
         // 新会话能力扩展：SessionInfo 第 2 字节为文件编号版本 1，第 3 字节为分块/画质协议版本 2。
         internal const byte TileProtocolVersion = 2;
@@ -197,6 +198,15 @@ namespace LocalRemoteDesktop.Models
             ValidatePayloadLength(Type, length + prefix);
             if (length < 0 || _payloadOffset < 0 || _payloadOffset > Payload.Length - length)
                 throw new InvalidDataException("发送长度超出缓冲区");
+
+            // 发送线程已在私有分块缓冲前预留协议头，直接一次写出，避免小头包和二次拼接。
+            if (Type == FrameType.TileBatch && _payloadOffset == WireHeaderSize && prefix == 0)
+            {
+                Payload[0] = (byte)Type;
+                WriteInt32LittleEndian(Payload, 1, length);
+                stream.Write(Payload, 0, WireHeaderSize + length);
+                return;
+            }
 
             var header = new byte[5 + prefix];
             header[0] = (byte)Type;

@@ -46,6 +46,9 @@ namespace LocalRemoteDesktop.Input
         }
 
         internal bool PointerBlocked { get; private set; }
+        // 仅供同一输入线程记录点击区域的发送优先级，不用于注入键鼠。
+        internal float PointerX { get; private set; } = float.NaN;
+        internal float PointerY { get; private set; } = float.NaN;
 
         internal void MovePointer(float x, float y, System.Drawing.Rectangle bounds)
         {
@@ -53,6 +56,8 @@ namespace LocalRemoteDesktop.Input
             if (!moved && !PointerBlocked)
                 System.Diagnostics.Debug.WriteLine("[Input] 定位失败，暂停点击和滚轮，等待下一次有效定位");
             PointerBlocked = !moved;
+            PointerX = x;
+            PointerY = y;
         }
 
         public void MouseDown(MouseButtonKind button)

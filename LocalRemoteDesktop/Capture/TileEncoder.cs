@@ -6,7 +6,7 @@ using LocalRemoteDesktop.Models;
 namespace LocalRemoteDesktop.Capture
 {
     /// <summary>
-    /// 单个 128x128 分块的内容分析和编码。只在采集线程、持有 ScreenCapture 锁时调用，
+    /// 单个 128x128 分块的内容分析和编码。每个并行工作槽独占一个实例，
     /// 复用一套临时缓冲，避免为每个分块长期保留图片或反复分配大数组。
     /// </summary>
     internal sealed class TileEncoder : IDisposable

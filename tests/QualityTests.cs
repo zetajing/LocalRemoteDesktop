@@ -886,6 +886,166 @@ internal static partial class SessionTests
         }
     }
 
+    private static void VerifyLargeFrameBytes(ScreenCapture capture, byte[] pixels, ImageQualityMode mode,
+        List<byte[]> packets)
+    {
+        // 用原单块编码器独立重编码，逐块核对实际收到的字节、编码类型、坐标及版本。
+        object encoder = Field(capture, "_tileEncoder").GetValue(capture);
+        var encode = encoder.GetType().GetMethod("EncodeTile", QUALITY_PRIVATE);
+        var seen = new HashSet<int>();
+        using (var expected = new MemoryStream())
+        {
+            foreach (var packet in packets)
+            {
+                int cursor = 16;
+                for (int i = 0; i < BitConverter.ToUInt16(packet, 8); i++)
+                {
+                    int x = BitConverter.ToUInt16(packet, cursor);
+                    int y = BitConverter.ToUInt16(packet, cursor + 2);
+                    int w = BitConverter.ToUInt16(packet, cursor + 4);
+                    int h = BitConverter.ToUInt16(packet, cursor + 6);
+                    Check(x % 128 == 0 && y % 128 == 0 && x < 1920 && y < 1080 &&
+                        w == 128 && h == Math.Min(128, 1080 - y) && seen.Add(y * 1920 + x), "tile geometry");
+                    expected.SetLength(0);
+                    object[] args = { pixels, 1920, x, y, w, h, mode, 95, 95, false, 2u, expected, false, false };
+                    var tile = (ScreenCapture.TileInfo)encode.Invoke(encoder, args);
+                    Check((TileEncoding)packet[cursor + 8] == tile.Encoding &&
+                        BitConverter.ToUInt32(packet, cursor + 10) == 2, "tile type/version");
+                    int length = BitConverter.ToInt32(packet, cursor + 14);
+                    cursor += 18;
+                    var actual = new byte[length];
+                    Buffer.BlockCopy(packet, cursor, actual, 0, length);
+                    CheckEncoderBytesEqual(expected.ToArray(), actual, "parallel vs serial");
+                    if (mode == ImageQualityMode.Lossless)
+                    {
+                        Check(tile.Encoding == TileEncoding.Png || tile.Encoding == TileEncoding.RawBgr24,
+                            "unexpected lossy tile");
+                        var decoded = tile.Encoding == TileEncoding.Png
+                            ? DecodeEncoderImageToBgr24(actual, w, h) : actual;
+                        for (int row = 0; row < h; row++)
+                        {
+                            int source = ((y + row) * 1920 + x) * 4;
+                            int target = row * w * 3;
+                            for (int col = 0; col < w; col++)
+                            {
+                                Check(decoded[target] == pixels[source] && decoded[target + 1] == pixels[source + 1] &&
+                                    decoded[target + 2] == pixels[source + 2], "lossless pixel mismatch");
+                                source += 4;
+                                target += 3;
+                            }
+                        }
+                    }
+                    cursor += length;
+                }
+                Check(cursor == packet.Length, "trailing tile data");
+            }
+        }
+        Check(seen.Count == 135, "incomplete large frame");
+        Console.WriteLine("PASS {0} 135 transmitted tiles byte-identical to serial encoding", mode);
+    }
+
+    // 每个分块都有实际变化。计时覆盖编码、排队、网络写入和回环对端收齐数据。
+    private static void TestLargeRedraw(ServerRunner runner, ScreenCapture capture, NetworkStream stream,
+        long session, ImageQualityMode mode)
+    {
+        const int width = 1920;
+        const int height = 1080;
+        byte[] pixels = BuildEncoderTestScreen(width, height);
+        var random = new Random(872);
+        // 左侧模拟带抗锯齿的文字，右侧混入照片类像素，覆盖 PNG、JPEG 和 Raw。
+        for (int y = 0; y < height; y++)
+        {
+            for (int x = 0; x < width; x++)
+            {
+                int offset = (y * width + x) * 4;
+                if (x >= 1664)
+                {
+                    pixels[offset] = (byte)random.Next(256);
+                    pixels[offset + 1] = (byte)random.Next(256);
+                    pixels[offset + 2] = (byte)random.Next(256);
+                }
+                else if (y % 18 < 12 && x % 9 < 3)
+                {
+                    byte shade = (byte)random.Next(32);
+                    pixels[offset] = pixels[offset + 1] = pixels[offset + 2] = shade;
+                }
+            }
+        }
+        Call(capture, "ConfigureTileSession", mode, 95, 95, 300);
+        Call(capture, "EnsureTileStateLocked", width, height, 128);
+        var config = Field(capture, "_qualityConfig").GetValue(capture);
+        int generation = (int)typeof(ScreenCapture).GetProperty("QualityGeneration", QUALITY_PRIVATE)
+            .GetValue(capture, null);
+        var frame_type = typeof(ScreenCapture).GetNestedType("CaptureFrame", BindingFlags.NonPublic);
+        var pending_type = typeof(ServerRunner).GetNestedType("PendingFrame", BindingFlags.NonPublic);
+        var mask = (bool[])Field(capture, "_tileChangedMask").GetValue(capture);
+        var encode_times = new List<double>();
+        var total_times = new List<double>();
+        var first_times = new List<double>();
+        long bytes = 0;
+        for (int pass = 0; pass <= 7; pass++)
+        {
+            for (int index = 0; index < mask.Length; index++)
+                mask[index] = true;
+            // 交替两张全屏画面，改变全部像素的蓝色通道，生成画面不计入编码耗时。
+            for (int i = 0; i < pixels.Length; i += 4)
+                pixels[i] ^= 127;
+            var packets = new List<byte[]>();
+            Field(runner, "_clickX").SetValue(runner, 1f);
+            Field(runner, "_clickY").SetValue(runner, 1f);
+            Field(runner, "_clickTicks").SetValue(runner, Stopwatch.GetTimestamp());
+            object frame = Activator.CreateInstance(frame_type);
+            var output = new MemoryStream();
+            var watch = Stopwatch.StartNew();
+            Call(capture, pass == 0 ? "EncodeTiledFullFrameLocked" : "EncodeChangedTilesLocked",
+                output, pixels, width, height, config, frame);
+            double encoded = watch.Elapsed.TotalMilliseconds;
+            var tiles = (List<ScreenCapture.TileInfo>)frame_type.GetProperty("Tiles", QUALITY_PRIVATE)
+                .GetValue(frame, null);
+            Check(tiles.Count == 135, "missing changed tiles");
+            bytes = output.Length;
+            object pending = Activator.CreateInstance(pending_type, QUALITY_PRIVATE, null,
+                new object[] { session, width, height, tiles, output, generation, true, pass == 0, false }, null);
+            Check((bool)Call(runner, "EnqueueFrame", pending, false), "large frame enqueue");
+            int received = 0;
+            long received_bytes = 0;
+            while (true)
+            {
+                var packet = ProtocolFrame.ReadFrom(stream);
+                if (packet.Type == FrameType.TileEnd)
+                    break;
+                if (packet.Type == FrameType.ScreenInfo)
+                    continue;
+                Check(packet.Type == FrameType.TileBatch, "unexpected large redraw packet");
+                int records = BitConverter.ToUInt16(packet.Payload, 8);
+                if (received == 0 && pass > 0)
+                {
+                    first_times.Add(watch.Elapsed.TotalMilliseconds);
+                    Check(records == 1 && BitConverter.ToUInt16(packet.Payload, 16) == 1792 &&
+                        BitConverter.ToUInt16(packet.Payload, 18) == 1024, "click tile not sent first");
+                }
+                if (pass == 1)
+                    packets.Add(packet.Payload);
+                received += records;
+                received_bytes += packet.Payload.Length - 16 - records * 18;
+            }
+            Check(received == tiles.Count && received_bytes == bytes, "partial redraw transmission");
+            if (pass > 0)
+            {
+                encode_times.Add(encoded);
+                total_times.Add(watch.Elapsed.TotalMilliseconds);
+            }
+            if (pass == 1)
+                VerifyLargeFrameBytes(capture, pixels, mode, packets);
+        }
+        first_times.Sort();
+        Console.WriteLine("INFO {0} first click tile={1:F2}ms", mode, first_times[3]);
+        encode_times.Sort();
+        total_times.Sort();
+        Console.WriteLine("PASS 1080p {0} 135 tiles median encode={1:F2}ms through TCP={2:F2}ms bytes={3}",
+            mode, encode_times[3], total_times[3], bytes);
+    }
+
     private static void TestServerTileSender()
     {
         var listener = new TcpListener(IPAddress.Loopback, 0);
@@ -1063,6 +1223,18 @@ internal static partial class SessionTests
                     BitConverter.ToUInt16(repair_batch.Payload, 8) == 1, "mixed repair batch flags");
                 Check(BitConverter.ToUInt32(repair_batch.Payload, 16 + 10) == 7, "mixed repair batch version");
                 Check(ProtocolFrame.ReadFrom(stream).Type == FrameType.TileEnd, "mixed frame TileEnd");
+                // 与程序一致：窗口线程创建 ScreenCapture，后台 MTA 线程执行采集编码。
+                System.Threading.Tasks.Task.Run(() =>
+                {
+                    TestLargeRedraw(runner, capture, stream, session, ImageQualityMode.HighDefinition);
+                    TestLargeRedraw(runner, capture, stream, session, ImageQualityMode.Lossless);
+                    Call(capture, "ReleaseIdleResources");
+                    var encoders = (Array)Field(capture, "_encoders").GetValue(capture);
+                    var streams = (MemoryStream[])Field(capture, "_workerStreams").GetValue(capture);
+                    for (int i = 0; i < streams.Length; i++)
+                        Check(encoders.GetValue(i) == null && streams[i] == null, "idle encoder not released");
+                    Console.WriteLine("PASS release idle worker encoders and buffers");
+                }).GetAwaiter().GetResult();
                 Console.WriteLine("PASS server SessionInfo, QualityRequest/State and batched TileBatch send");
             }
             Check(SpinWait.SpinUntil(() => !server.IsConnected, 3000), "first session did not close");
