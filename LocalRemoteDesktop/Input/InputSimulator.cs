@@ -13,6 +13,9 @@ namespace LocalRemoteDesktop.Input
         [DllImport("user32.dll", SetLastError = true)]
         private static extern uint SendInput(uint nInputs, INPUT[] pInputs, int cbSize);
 
+        [DllImport("user32.dll", EntryPoint = "MapVirtualKeyW")]
+        private static extern uint MapVirtualKey(uint code, uint mapType);
+
         [DllImport("user32.dll", SetLastError = true)]
         private static extern bool SetCursorPos(int x, int y);
 
@@ -84,7 +87,9 @@ namespace LocalRemoteDesktop.Input
         private const uint MOUSEEVENTF_WHEEL = 0x0800;
 
         private const uint KEYEVENTF_KEYDOWN = 0x0000;
+        private const uint KEYEVENTF_EXTENDEDKEY = 0x0001;
         private const uint KEYEVENTF_KEYUP = 0x0002;
+        private const uint MAPVK_VK_TO_VSC_EX = 4;
 
         #endregion
 
@@ -197,44 +202,38 @@ namespace LocalRemoteDesktop.Input
             SendInput(1, new[] { input }, Marshal.SizeOf<INPUT>());
         }
 
-        /// <summary>键盘按键按下</summary>
+        /// <summary>按下被控端虚拟键。</summary>
         public static void KeyDown(int virtualKey)
         {
-            var input = new INPUT
-            {
-                type = INPUT_KEYBOARD,
-                u = new INPUTUNION
-                {
-                    ki = new KEYBDINPUT
-                    {
-                        wVk = (ushort)virtualKey,
-                        dwFlags = KEYEVENTF_KEYDOWN,
-                        time = 0,
-                        dwExtraInfo = IntPtr.Zero
-                    }
-                }
-            };
-            SendInput(1, new[] { input }, Marshal.SizeOf<INPUT>());
+            SendKeyboardInput(virtualKey, KEYEVENTF_KEYDOWN);
         }
 
-        /// <summary>键盘按键释放</summary>
+        /// <summary>释放被控端虚拟键。</summary>
         public static void KeyUp(int virtualKey)
         {
-            var input = new INPUT
+            SendKeyboardInput(virtualKey, KEYEVENTF_KEYUP);
+        }
+
+        private static void SendKeyboardInput(int virtualKey, uint flags)
+        {
+            if (virtualKey <= 0 || virtualKey > 255)
+                return;
+
+            // 按被控端布局补齐扫描码，E0 前缀用于区分方向键、右 Ctrl 等扩展键。
+            uint scan = MapVirtualKey((uint)virtualKey, MAPVK_VK_TO_VSC_EX);
+            if ((scan & 0xFF00) == 0xE000)
+                flags |= KEYEVENTF_EXTENDEDKEY;
+
+            var input = new INPUT { type = INPUT_KEYBOARD };
+            input.u.ki.wVk = (ushort)virtualKey;
+            input.u.ki.wScan = (ushort)(scan & 0xFF);
+            input.u.ki.dwFlags = flags;
+            if (SendInput(1, new[] { input }, Marshal.SizeOf<INPUT>()) != 1)
             {
-                type = INPUT_KEYBOARD,
-                u = new INPUTUNION
-                {
-                    ki = new KEYBDINPUT
-                    {
-                        wVk = (ushort)virtualKey,
-                        dwFlags = KEYEVENTF_KEYUP,
-                        time = 0,
-                        dwExtraInfo = IntPtr.Zero
-                    }
-                }
-            };
-            SendInput(1, new[] { input }, Marshal.SizeOf<INPUT>());
+                // 不记录具体键值，避免日志包含用户输入。
+                int error = Marshal.GetLastWin32Error();
+                Utils.FrameDiagnostics.RecordEvent($"键盘输入未被系统接收，Win32 错误码 {error}");
+            }
         }
     }
 }

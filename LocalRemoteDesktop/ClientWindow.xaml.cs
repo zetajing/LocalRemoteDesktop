@@ -23,6 +23,8 @@ namespace LocalRemoteDesktop
         private readonly int _targetPort;
         private volatile bool _isClosing;
         private bool _hasWarnedReadOnly;
+        // 仅记录本窗口实际转发且尚未松开的虚拟键，失焦时补发释放。
+        private readonly bool[] _pressedRemoteKeys = new bool[256];
 
         // 帧率统计
         private long _displayedFrameCount;   // 只计真正显示出来的画面
@@ -79,7 +81,12 @@ namespace LocalRemoteDesktop
             };
             _hideStatsTimer.Tick += HideStatsBar;
             RemoteImage.LostMouseCapture += (sender, args) => ReleaseRemoteButtons();
-            Deactivated += (sender, args) => ReleaseRemoteButtons();
+            Activated += (sender, args) => RemoteImage.Focus();
+            Deactivated += (sender, args) =>
+            {
+                ReleaseRemoteKeys();
+                ReleaseRemoteButtons();
+            };
 
             _latencyWatch.Start();
             _statsWindowStartTicks = _latencyWatch.ElapsedTicks;
@@ -127,7 +134,7 @@ namespace LocalRemoteDesktop
 
         private void OnLoaded(object sender, RoutedEventArgs e)
         {
-            Focus();
+            RemoteImage.Focus();
             ThreadPool.QueueUserWorkItem(_ => ConnectToServer());
         }
 
@@ -570,6 +577,7 @@ namespace LocalRemoteDesktop
                 if (_isClosing)
                     return;
                 // 首帧之前即断开时也需要执行延迟释放。
+                ReleaseRemoteKeys();
                 ReleaseRemoteButtons();
                 _statsTimer.Start();
                 StatusText.Text = "连接已断开";
@@ -1336,6 +1344,9 @@ namespace LocalRemoteDesktop
             if (!TrySendPointer(e) || (!RemoteImage.IsMouseCaptured && !RemoteImage.CaptureMouse()))
                 return;
 
+            if (!RemoteImage.IsKeyboardFocused)
+                RemoteImage.Focus();
+
             bool left = e.ChangedButton == MouseButton.Left;
             if (left)
                 _remoteLeftDown = true;
@@ -1385,56 +1396,92 @@ namespace LocalRemoteDesktop
 
         #region 键盘事件
 
-        private void OnPreviewKeyDown(object sender, KeyEventArgs e)
+        private static Key GetInputKey(KeyEventArgs e)
         {
-            if (e.Key == Key.Escape)
+            // WPF 对 Alt 组合键、输入法和死键使用占位值，必须先取回实际按键。
+            switch (e.Key)
             {
-                Close();
-                e.Handled = true;
-            }
-            else if (e.Key == Key.F11)
-            {
-                ToggleFullscreen();
-                e.Handled = true;
-            }
-            else if (e.Key == Key.F && (Keyboard.Modifiers & ModifierKeys.Control) == ModifierKeys.Control)
-            {
-                OnSendFile(null, null);
-                e.Handled = true;
-            }
-            else if (e.Key == Key.F12)
-            {
-                if (!e.IsRepeat)
-                    ToggleStatsPin();
-                e.Handled = true;
+                case Key.System: return e.SystemKey;
+                case Key.ImeProcessed: return e.ImeProcessedKey;
+                case Key.DeadCharProcessed: return e.DeadCharProcessedKey;
+                default: return e.Key;
             }
         }
 
-        private void OnKeyDown(object sender, KeyEventArgs e)
+        private void OnPreviewKeyDown(object sender, KeyEventArgs e)
         {
-            if (!_isConnected) return;
-            if (e.Key == Key.Escape || e.Key == Key.F11 || e.Key == Key.F12) return;
+            Key key = GetInputKey(e);
+            // Alt+F4 仍由本地窗口处理，不能意外关闭对端正在编辑的程序。
+            if (key == Key.F4 && (Keyboard.Modifiers & ModifierKeys.Alt) != 0)
+                return;
+            if (key == Key.Escape)
+            {
+                e.Handled = true;
+                Close();
+                return;
+            }
+
+            if (key == Key.F11 || key == Key.F12)
+            {
+                e.Handled = true;
+                if (!e.IsRepeat)
+                {
+                    if (key == Key.F11)
+                        ToggleFullscreen();
+                    else
+                        ToggleStatsPin();
+                }
+                return;
+            }
+
+            if (key == Key.F && Keyboard.Modifiers == ModifierKeys.Control)
+            {
+                e.Handled = true;
+                if (!e.IsRepeat)
+                    OnSendFile(null, null);
+                return;
+            }
+
+            if (!_isConnected)
+                return;
             if (!CanControlInput())
             {
                 NotifyReadOnlySession();
                 return;
             }
 
-            var vk = KeyInterop.VirtualKeyFromKey(e.Key);
-            _client?.QueueCommand(ProtocolFrame.CreateKeyEvent(FrameType.KeyDown, vk));
+            int vk = KeyInterop.VirtualKeyFromKey(key);
+            if (vk <= 0 || vk >= _pressedRemoteKeys.Length)
+                return;
+
+            // 在本地控件处理 Tab、空格等按键之前转发。长按产生的重复按下正常保留。
+            e.Handled = true;
+            _pressedRemoteKeys[vk] = true;
+            _client.QueueCommand(ProtocolFrame.CreateKeyEvent(FrameType.KeyDown, vk));
         }
 
-        private void OnKeyUp(object sender, KeyEventArgs e)
+        private void OnPreviewKeyUp(object sender, KeyEventArgs e)
         {
-            // 松开事件不看授权：与鼠标按钮同理，授权在按下期间被收回时仍要补发 KeyUp。
-            if (!_isConnected) return;
-            if (e.Key == Key.Escape || e.Key == Key.F11 || e.Key == Key.F12) return;
+            int vk = KeyInterop.VirtualKeyFromKey(GetInputKey(e));
+            if (vk <= 0 || vk >= _pressedRemoteKeys.Length || !_pressedRemoteKeys[vk])
+                return;
 
-            var vk = KeyInterop.VirtualKeyFromKey(e.Key);
+            e.Handled = true;
+            _pressedRemoteKeys[vk] = false;
             _client?.QueueCommand(ProtocolFrame.CreateKeyEvent(FrameType.KeyUp, vk));
         }
 
-        private void OnTextInput(object sender, TextCompositionEventArgs e) { }
+        private void ReleaseRemoteKeys()
+        {
+            for (int vk = 1; vk < _pressedRemoteKeys.Length; vk++)
+            {
+                if (!_pressedRemoteKeys[vk])
+                    continue;
+                _pressedRemoteKeys[vk] = false;
+                if (_isConnected)
+                    _client?.QueueCommand(ProtocolFrame.CreateKeyEvent(FrameType.KeyUp, vk));
+            }
+        }
 
         private void OnDragOver(object sender, DragEventArgs e)
         {

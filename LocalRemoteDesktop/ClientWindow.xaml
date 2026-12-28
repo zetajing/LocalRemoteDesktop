@@ -10,15 +10,17 @@
         AllowDrop="True"
         DragOver="OnDragOver"
         Drop="OnDrop"
-        KeyDown="OnKeyDown"
-        KeyUp="OnKeyUp"
+        InputMethod.IsInputMethodEnabled="False"
         PreviewKeyDown="OnPreviewKeyDown"
+        PreviewKeyUp="OnPreviewKeyUp"
         Loaded="OnLoaded"
         Closed="OnClosed">
 
     <Grid>
         <!-- 远程画面 (填满整个窗口) -->
         <Image x:Name="RemoteImage"
+               Focusable="True" FocusVisualStyle="{x:Null}"
+               InputMethod.IsInputMethodEnabled="False"
                Stretch="Uniform"
                VerticalAlignment="Stretch"
                HorizontalAlignment="Stretch"/>

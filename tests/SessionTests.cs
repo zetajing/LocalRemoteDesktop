@@ -1,6 +1,8 @@
 using System;
 using System.IO;
 using System.Windows.Media;
+using System.Windows.Input;
+using System.Windows.Interop;
 using System.Windows.Threading;
 using System.Net;
 using System.Net.Sockets;
@@ -136,6 +138,55 @@ internal static partial class SessionTests
                 Math.Round((float)args[6] * 1079) == row, "pixel mismatch");
         }
         Console.WriteLine("PASS 1920 mouse positions, black bars and drag clipping");
+    }
+
+    private static void TestKeyboard(TcpListener listener, int port)
+    {
+        // 仅在隐藏的 WPF 画面上路由按键，回环对端只读协议，不向实际桌面注入输入。
+        var window = new ClientWindow("127.0.0.1", port);
+        try
+        {
+            var image = (System.Windows.Controls.Image)window.FindName("RemoteImage");
+            Check(image.Focusable && !InputMethod.GetIsInputMethodEnabled(image), "keyboard focus or IME");
+            var client = new RemoteClient();
+            Field(window, "_client").SetValue(window, client);
+            Check(client.Connect("127.0.0.1", port), "keyboard connect");
+            Field(window, "_isConnected").SetValue(window, true);
+            var options = new HwndSourceParameters("KeyboardTest") { WindowStyle = 0 };
+            using (var source = new HwndSource(options))
+            using (var peer = listener.AcceptTcpClient())
+            {
+                peer.ReceiveTimeout = 2000;
+                var stream = peer.GetStream();
+                WriteFrame(stream, ProtocolFrame.CreateSessionInfo(SessionPermissions.ControlInput));
+                Check(SpinWait.SpinUntil(() => client.Permissions == SessionPermissions.ControlInput, 1500), "keyboard permission");
+                foreach (var key in new[] { Key.A, Key.D1, Key.Space, Key.Tab, Key.Return, Key.Back, Key.Left })
+                {
+                    foreach (bool down in new[] { true, false })
+                    {
+                        var args = new KeyEventArgs(Keyboard.PrimaryDevice, source, 0, key);
+                        args.RoutedEvent = down ? Keyboard.PreviewKeyDownEvent : Keyboard.PreviewKeyUpEvent;
+                        image.RaiseEvent(args);
+                        Check(args.Handled, "unhandled " + key);
+                        var frame = ProtocolFrame.ReadFrom(stream);
+                        Check(frame.Type == (down ? FrameType.KeyDown : FrameType.KeyUp) &&
+                            BitConverter.ToInt32(frame.Payload, 0) == KeyInterop.VirtualKeyFromKey(key), "key mismatch");
+                    }
+                }
+                image.RaiseEvent(new KeyEventArgs(Keyboard.PrimaryDevice, source, 0, Key.LeftCtrl)
+                    { RoutedEvent = Keyboard.PreviewKeyDownEvent });
+                Call(window, "ReleaseRemoteKeys");
+                Check(ProtocolFrame.ReadFrom(stream).Type == FrameType.KeyDown &&
+                    ProtocolFrame.ReadFrom(stream).Type == FrameType.KeyUp, "stuck Ctrl");
+                Call(window, "ReleaseRemoteKeys");
+                Check(!stream.DataAvailable, "duplicate key up");
+                Console.WriteLine("PASS WPF keyboard focus settings, typing, editing and modifier release");
+            }
+        }
+        finally
+        {
+            window.Close();
+        }
     }
 
     private static void TestCommands(TcpListener listener, int port)
@@ -381,6 +432,7 @@ internal static partial class SessionTests
             TestCanvas();
             TestRecovery(listener, port);
             TestPointerMapping();
+            TestKeyboard(listener, port);
             TestCommands(listener, port);
             int seconds = int.Parse(args[0]);
             TestFileProtocol(listener, port, false);
