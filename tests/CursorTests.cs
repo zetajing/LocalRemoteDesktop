@@ -146,13 +146,30 @@ internal static partial class SessionTests
             Check(Math.Abs(Canvas.GetLeft(cursor_image) - 120 * scale) < 1.0, "cursor moved x");
             Check(Math.Abs(Canvas.GetTop(cursor_image) - 130 * scale) < 1.0, "cursor moved y");
 
+            // 非零热点光标（如 I 形/手型）：形状左上角 = 热点坐标 - 热点偏移，指针尖端才对得上。
+            var hotspot_update = new CursorUpdateInfo
+            {
+                Visible = true, X = 100, Y = 110, HasShape = true, Width = 8, Height = 8,
+                HotspotX = 4, HotspotY = 4, ShapeBgra = shape,
+            };
+            Call(window, "HandleCursorUpdate", ProtocolFrame.CreateCursorUpdate(hotspot_update));
+            PumpClient(window, 50);
+            Check(Math.Abs(Canvas.GetLeft(cursor_image) - (100 - 4) * scale) < 1.0, "cursor hotspot x offset");
+            Check(Math.Abs(Canvas.GetTop(cursor_image) - (110 - 4) * scale) < 1.0, "cursor hotspot y offset");
+            // 后续仅位置更新仍沿用该热点偏移。
+            Call(window, "HandleCursorUpdate", ProtocolFrame.CreateCursorUpdate(
+                new CursorUpdateInfo { Visible = true, X = 150, Y = 160 }));
+            PumpClient(window, 50);
+            Check(Math.Abs(Canvas.GetLeft(cursor_image) - (150 - 4) * scale) < 1.0, "cursor hotspot persists x");
+            Check(Math.Abs(Canvas.GetTop(cursor_image) - (160 - 4) * scale) < 1.0, "cursor hotspot persists y");
+
             // 隐藏光标恢复本地箭头。
             Call(window, "HandleCursorUpdate", ProtocolFrame.CreateCursorUpdate(
                 new CursorUpdateInfo { Visible = false, X = 120, Y = 130 }));
             PumpClient(window, 50);
             Check(cursor_image.Visibility == Visibility.Collapsed, "cursor not hidden");
             Check(image.Cursor == Cursors.Arrow, "local cursor not restored");
-            Console.WriteLine("PASS client cursor overlay show/move/hide and local cursor swap");
+            Console.WriteLine("PASS client cursor overlay show/move/hide, hotspot alignment and local cursor swap");
         }
         finally
         {

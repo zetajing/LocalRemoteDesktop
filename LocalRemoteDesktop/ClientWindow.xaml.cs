@@ -120,6 +120,10 @@ namespace LocalRemoteDesktop
         private ImageSource _defaultCursorShape;
         private int _cursorShapeWidth;
         private int _cursorShapeHeight;
+        private int _pendingCursorHotspotX;
+        private int _pendingCursorHotspotY;
+        private int _cursorHotspotX;
+        private int _cursorHotspotY;
         private int _cursorRemoteX;
         private int _cursorRemoteY;
         private bool _cursorVisible;
@@ -856,6 +860,8 @@ namespace LocalRemoteDesktop
                 {
                     _pendingCursorShape = shape;
                     _pendingCursorShapeIncluded = true;
+                    _pendingCursorHotspotX = info.HotspotX;
+                    _pendingCursorHotspotY = info.HotspotY;
                 }
                 if (!_cursorUpdatePosted)
                 {
@@ -892,6 +898,8 @@ namespace LocalRemoteDesktop
                 _cursorShape = shape;
                 _cursorShapeWidth = Math.Max(1, (int)Math.Round(shape.Width));
                 _cursorShapeHeight = Math.Max(1, (int)Math.Round(shape.Height));
+                _cursorHotspotX = _pendingCursorHotspotX;
+                _cursorHotspotY = _pendingCursorHotspotY;
             }
             UpdateCursorOverlay();
         }
@@ -916,8 +924,10 @@ namespace LocalRemoteDesktop
             RemoteCursorImage.Source = has_shape ? _cursorShape : _defaultCursorShape;
             RemoteCursorImage.Width = Math.Max(1, cursor_width * scale);
             RemoteCursorImage.Height = Math.Max(1, cursor_height * scale);
-            Canvas.SetLeft(RemoteCursorImage, _cursorRemoteX * scale);
-            Canvas.SetTop(RemoteCursorImage, _cursorRemoteY * scale);
+            // 服务端发送的是光标热点（指针尖端）坐标；形状左上角 = 热点 - 形状热点偏移，
+            // 否则 I 形/手型/十字等非零热点光标会整体偏移，导致鼠标位置对不上。
+            Canvas.SetLeft(RemoteCursorImage, (_cursorRemoteX - _cursorHotspotX) * scale);
+            Canvas.SetTop(RemoteCursorImage, (_cursorRemoteY - _cursorHotspotY) * scale);
             RenderOptions.SetBitmapScalingMode(RemoteCursorImage,
                 _displayScaleKind == DisplayScaleKind.OneToOne
                     ? BitmapScalingMode.NearestNeighbor : BitmapScalingMode.HighQuality);
