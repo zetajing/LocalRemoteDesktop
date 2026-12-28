@@ -28,7 +28,7 @@ namespace LocalRemoteDesktop.Capture
         private int _jpegQuality;
         private int _highJpegQuality = DefaultHighJpegQuality;
         private int _staticRefreshMilliseconds = DefaultStaticRefreshMilliseconds;
-        private int _qualityGeneration = 1;
+        private volatile int _qualityGeneration = 1;
         private CaptureQualityConfig _qualityConfig = new CaptureQualityConfig();
         private int _captureErrors;
         private const int MaxCaptureErrors = 3;
@@ -63,7 +63,8 @@ namespace LocalRemoteDesktop.Capture
         private bool[] _tileNeedsLosslessRefresh;
         private TileEncoding[] _tileLastEncoding;
         private bool[] _tileIsQueued;
-        private ulong[] _tileHashes;
+        // 采集缓冲会被下一帧覆盖，单独保留已编码的像素，用于精确过滤重复重绘。
+        private byte[] _encodedPixels;
         private bool[] _tileChangedMask;
         private bool _tileBaseValid;
         private int _repairScanCursor;
@@ -83,14 +84,8 @@ namespace LocalRemoteDesktop.Capture
         public int JpegQuality => _jpegQuality;
 
         /// <summary>当前画质代数；切换画质或新会话时递增，用于丢弃旧模式采集结果。</summary>
-        internal int QualityGeneration
-        {
-            get
-            {
-                lock (_captureLock)
-                    return _qualityGeneration;
-            }
-        }
+        // 配置变更仍在采集锁内串行执行。发送已编码帧只需读取代数，不能等待下一次 DXGI 取帧。
+        internal int QualityGeneration => _qualityGeneration;
 
         /// <summary>当前会话是否已切换到新版分块协议（无锁读取，供光标线程判断）。</summary>
         internal bool IsTileProtocolActive => _tileProtocolActive;
@@ -123,6 +118,7 @@ namespace LocalRemoteDesktop.Capture
             internal int Width { get; set; }
             internal int Height { get; set; }
             internal bool SkippedPointerUpdate { get; set; }
+            internal bool HasDesktopUpdate { get; set; }
             internal bool IsFullFrame { get; set; }
             internal bool UsesTileProtocol { get; set; }
             internal bool IsRepair { get; set; }
@@ -390,8 +386,6 @@ namespace LocalRemoteDesktop.Capture
             ClearRepairFlagsLocked();
             if (_tileLastEncoding != null)
                 Array.Clear(_tileLastEncoding, 0, _tileLastEncoding.Length);
-            if (_tileHashes != null)
-                Array.Clear(_tileHashes, 0, _tileHashes.Length);
             if (_tileChangedMask != null)
                 Array.Clear(_tileChangedMask, 0, _tileChangedMask.Length);
         }
@@ -407,7 +401,7 @@ namespace LocalRemoteDesktop.Capture
             _tileNeedsLosslessRefresh = null;
             _tileLastEncoding = null;
             _tileIsQueued = null;
-            _tileHashes = null;
+            _encodedPixels = null;
             _tileChangedMask = null;
             _tileBaseValid = false;
         }
@@ -430,7 +424,7 @@ namespace LocalRemoteDesktop.Capture
             _tileNeedsLosslessRefresh = new bool[count];
             _tileLastEncoding = new TileEncoding[count];
             _tileIsQueued = new bool[count];
-            _tileHashes = new ulong[count];
+            _encodedPixels = new byte[checked(width * height * 4)];
             _tileChangedMask = new bool[count];
             _tileBaseValid = false;
             _repairScanCursor = 0;
@@ -598,24 +592,25 @@ namespace LocalRemoteDesktop.Capture
                     }
 
                     EnsureTileStateLocked(width, height, config.TileSize);
+                    if (_firstFrame || sizeChanged || !_tileBaseValid)
+                    {
+                        // 首帧、切屏和补图请求必须完整发送，不能按前一帧过滤。
+                        EncodeTiledFullFrameLocked(output, pixels, width, height, config, result);
+                        return result;
+                    }
+
+                    result.HasDesktopUpdate = true;
                     if (is_full)
                     {
-                        EncodeTiledFullFrameLocked(output, pixels, width, height, config, result,
-                            update_hashes: true);
-                        return result;
+                        // 没有脏矩形时 DXGI 读回整屏，但画面可能仅有小范围变化。
+                        for (int i = 0; i < _tileChangedMask.Length; i++)
+                            _tileChangedMask[i] = true;
                     }
-
-                    if (!_tileBaseValid)
+                    else
                     {
-                        // 没有完整底图时不能只发局部，按整屏补齐。
-                        EncodeTiledFullFrameLocked(output, pixels, width, height, config, result,
-                            update_hashes: true);
-                        return result;
+                        MarkChangedTilesLocked(width, height, config.TileSize, dirtyRect);
                     }
-
-                    MarkChangedTilesLocked(width, height, config.TileSize, dirtyRect);
-                    EncodeChangedTilesLocked(output, pixels, width, height, config, result,
-                        update_hashes: true);
+                    EncodeChangedTilesLocked(output, pixels, width, height, config, result);
                     return result;
                 }
                 finally
@@ -665,7 +660,7 @@ namespace LocalRemoteDesktop.Capture
         }
 
         private void EncodeTiledFullFrameLocked(MemoryStream output, byte[] pixels, int width, int height,
-            CaptureQualityConfig config, CaptureFrame result, bool update_hashes)
+            CaptureQualityConfig config, CaptureFrame result)
         {
             int count = _tileColumns * _tileRows;
             long now = System.Diagnostics.Stopwatch.GetTimestamp();
@@ -676,8 +671,6 @@ namespace LocalRemoteDesktop.Capture
                 uint version = ++_tileVersions[index];
                 _tileLastChangedTicks[index] = now;
                 _tileIsQueued[index] = false;
-                if (update_hashes)
-                    _tileHashes[index] = ComputeTileHash(pixels, width, x, y, tile_width, tile_height);
 
                 var tile = EncodeTileLocked(output, pixels, width, x, y, tile_width, tile_height,
                     config, false, version, out bool is_lossy);
@@ -685,6 +678,7 @@ namespace LocalRemoteDesktop.Capture
                 _tileNeedsLosslessRefresh[index] = is_lossy && config.Mode != ImageQualityMode.Lossless;
                 result.Tiles.Add(tile);
             }
+            Buffer.BlockCopy(pixels, 0, _encodedPixels, 0, _encodedPixels.Length);
             result.IsFullFrame = true;
             _tileBaseValid = true;
             _firstFrame = false;
@@ -692,7 +686,7 @@ namespace LocalRemoteDesktop.Capture
         }
 
         private void EncodeChangedTilesLocked(MemoryStream output, byte[] pixels, int width, int height,
-            CaptureQualityConfig config, CaptureFrame result, bool update_hashes)
+            CaptureQualityConfig config, CaptureFrame result)
         {
             int count = _tileColumns * _tileRows;
             long now = System.Diagnostics.Stopwatch.GetTimestamp();
@@ -701,19 +695,24 @@ namespace LocalRemoteDesktop.Capture
             {
                 if (!_tileChangedMask[index])
                     continue;
-                int x, y, tile_width, tile_height;
-                GetTileBounds(index, config.TileSize, out x, out y, out tile_width, out tile_height);
+                GetTileBounds(index, config.TileSize, out int x, out int y, out int tile_width, out int tile_height);
+                // DXGI 的脏矩形可能包含大量未变化的文字，跳过时保留旧版本和静止修复计时。
+                if (!HasPixelChanges(pixels, width, x, y, tile_width, tile_height))
+                    continue;
                 uint version = ++_tileVersions[index];
                 _tileLastChangedTicks[index] = now;
                 _tileIsQueued[index] = false;
-                if (update_hashes)
-                    _tileHashes[index] = ComputeTileHash(pixels, width, x, y, tile_width, tile_height);
 
                 var tile = EncodeTileLocked(output, pixels, width, x, y, tile_width, tile_height,
                     config, false, version, out bool is_lossy);
                 _tileLastEncoding[index] = tile.Encoding;
                 _tileNeedsLosslessRefresh[index] = is_lossy && config.Mode != ImageQualityMode.Lossless;
                 result.Tiles.Add(tile);
+                for (int row = y; row < y + tile_height; row++)
+                {
+                    int offset = (row * width + x) * 4;
+                    Buffer.BlockCopy(pixels, offset, _encodedPixels, offset, tile_width * 4);
+                }
                 any = true;
             }
             result.IsFullFrame = false;
@@ -750,23 +749,19 @@ namespace LocalRemoteDesktop.Capture
             return tile;
         }
 
-        private static ulong ComputeTileHash(byte[] pixels, int full_width, int x, int y,
-            int width, int height)
+        private bool HasPixelChanges(byte[] pixels, int full_width, int x, int y, int width, int height)
         {
-            const ulong FNV_OFFSET = 14695981039346656037UL;
-            const ulong FNV_PRIME = 1099511628211UL;
-            ulong hash = FNV_OFFSET;
-            for (int row = 0; row < height; row++)
+            for (int row = y; row < y + height; row++)
             {
-                int offset = ((y + row) * full_width + x) * 4;
-                int end = offset + width * 4;
-                for (; offset < end; offset++)
+                int start = (row * full_width + x) * 4;
+                int end = start + width * 4;
+                for (int i = start; i < end; i++)
                 {
-                    hash ^= pixels[offset];
-                    hash *= FNV_PRIME;
+                    if (pixels[i] != _encodedPixels[i])
+                        return true;
                 }
             }
-            return hash;
+            return false;
         }
 
         /// <summary>
@@ -983,6 +978,8 @@ namespace LocalRemoteDesktop.Capture
                         return result;
                     }
 
+                    // GDI 已由 GdiFrameIntervalMs 限速，无变化时无需再等一次空闲间隔。
+                    result.HasDesktopUpdate = true;
                     CopyBitmapToBgra(bmp, width, height);
                     _latestPixels = _gdiPixels;
                     _latestWidth = width;
@@ -993,29 +990,14 @@ namespace LocalRemoteDesktop.Capture
                     bool should_report = _firstFrame || _hasReportedGdiError;
                     if (full)
                     {
-                        EncodeTiledFullFrameLocked(output, _gdiPixels, width, height, config, result,
-                            update_hashes: true);
+                        EncodeTiledFullFrameLocked(output, _gdiPixels, width, height, config, result);
                     }
                     else
                     {
-                        int count = _tileColumns * _tileRows;
-                        Array.Clear(_tileChangedMask, 0, count);
-                        bool any = false;
-                        for (int index = 0; index < count; index++)
-                        {
-                            int x, y, tile_width, tile_height;
-                            GetTileBounds(index, config.TileSize, out x, out y, out tile_width, out tile_height);
-                            ulong hash = ComputeTileHash(_gdiPixels, width, x, y, tile_width, tile_height);
-                            if (hash != _tileHashes[index])
-                            {
-                                _tileHashes[index] = hash;
-                                _tileChangedMask[index] = true;
-                                any = true;
-                            }
-                        }
-                        if (any)
-                            EncodeChangedTilesLocked(output, _gdiPixels, width, height, config, result,
-                                update_hashes: false);
+                        // GDI 没有脏矩形，复用与 DXGI 相同的逐块像素比较。
+                        for (int i = 0; i < _tileChangedMask.Length; i++)
+                            _tileChangedMask[i] = true;
+                        EncodeChangedTilesLocked(output, _gdiPixels, width, height, config, result);
                     }
                     if (should_report)
                     {

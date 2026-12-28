@@ -147,8 +147,8 @@ namespace LocalRemoteDesktop
                     {
                         bool scheduled_repair = TryScheduleRepairs(sessionId);
                         CheckQualityStateChange(sessionId);
-                        // 独立光标事件已正常消费，直接让 DXGI 等下一帧。保留异常路径的限速。
-                        if (!scheduled_repair && !captured.SkippedPointerUpdate &&
+                        // 光标或内容重复的桌面帧已正常消费，直接让 DXGI 等下一帧，避免点击反馈多等 50ms。
+                        if (!scheduled_repair && !captured.SkippedPointerUpdate && !captured.HasDesktopUpdate &&
                             captureWatch.ElapsedMilliseconds < IdleDelayMilliseconds)
                             Thread.Sleep(IdleDelayMilliseconds);
                         continue;

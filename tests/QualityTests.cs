@@ -685,6 +685,52 @@ internal static partial class SessionTests
         }
     }
 
+    private static void TestClickRedraw()
+    {
+        // 模拟应用响应点击：驱动上报大面积重绘，实际只有一个控件改变。
+        const int width = 1920;
+        const int height = 1080;
+        byte[] pixels = BuildEncoderTestScreen(width, height);
+        using (var capture = new ScreenCapture())
+        using (var output = new MemoryStream())
+        {
+            Call(capture, "ConfigureTileSession", ImageQualityMode.HighDefinition, 95, 95, 300);
+            Call(capture, "EnsureTileStateLocked", width, height, 128);
+            var config = Field(capture, "_qualityConfig").GetValue(capture);
+            var frame_type = typeof(ScreenCapture).GetNestedType("CaptureFrame", BindingFlags.NonPublic);
+            var mask = (bool[])Field(capture, "_tileChangedMask").GetValue(capture);
+            var watch = Stopwatch.StartNew();
+            Call(capture, "EncodeTiledFullFrameLocked", output, pixels, width, height, config,
+                Activator.CreateInstance(frame_type));
+            Console.WriteLine("INFO full HD screen {0}ms, {1} bytes", watch.ElapsedMilliseconds, output.Length);
+            for (int i = 0; i < mask.Length; i++)
+                mask[i] = true;
+            var timings = new List<double>();
+            int count = 0;
+            for (int i = 0; i < 7; i++)
+            {
+                pixels[(height * width - 1) * 4] ^= 1;
+                var frame = Activator.CreateInstance(frame_type);
+                output.SetLength(0);
+                watch.Restart();
+                Call(capture, "EncodeChangedTilesLocked", output, pixels, width, height, config, frame);
+                timings.Add(watch.Elapsed.TotalMilliseconds);
+                count = ((System.Collections.IList)frame_type.GetProperty("Tiles", QUALITY_PRIVATE)
+                    .GetValue(frame, null)).Count;
+            }
+            long changed_bytes = output.Length;
+            Check(count == 1, "unchanged tiles encoded again");
+            var versions = (uint[])Field(capture, "_tileVersions").GetValue(capture);
+            Check(versions[0] == 1 && versions[versions.Length - 1] == 8, "incorrect redraw versions");
+            output.SetLength(0);
+            Call(capture, "EncodeChangedTilesLocked", output, pixels, width, height, config,
+                Activator.CreateInstance(frame_type));
+            Check(output.Length == 0, "identical redraw must not send tiles");
+            timings.Sort();
+            Console.WriteLine("PASS click redraw median={0:F2}ms, tiles={1}, bytes={2}", timings[3], count, changed_bytes);
+        }
+    }
+
     private static void TestStaticRepairScheduling()
     {
         using (var capture = new ScreenCapture())
@@ -720,7 +766,7 @@ internal static partial class SessionTests
             object frame = Activator.CreateInstance(frame_type);
             using (var output = new MemoryStream())
             {
-                Call(capture, "EncodeTiledFullFrameLocked", output, pixels, 256, 256, config, frame, true);
+                Call(capture, "EncodeTiledFullFrameLocked", output, pixels, 256, 256, config, frame);
                 var full_tiles = (System.Collections.IList)frame_type.GetProperty("Tiles", QUALITY_PRIVATE)
                     .GetValue(frame, null);
                 Check(full_tiles.Count == 4, "full frame should have 4 tiles");
@@ -773,7 +819,7 @@ internal static partial class SessionTests
                 using (var changed_output = new MemoryStream())
                 {
                     Call(capture, "EncodeChangedTilesLocked", changed_output, pixels, 256, 256, config,
-                        Activator.CreateInstance(frame_type), true);
+                        Activator.CreateInstance(frame_type));
                 }
                 Call(capture, "RequeueRepairs", second_tiles);
                 var needs = (bool[])Field(capture, "_tileNeedsLosslessRefresh").GetValue(capture);
@@ -800,7 +846,7 @@ internal static partial class SessionTests
             using (var full_output = new MemoryStream())
             {
                 Call(capture, "EncodeTiledFullFrameLocked", full_output, pixels, 256, 256, config,
-                    Activator.CreateInstance(frame_type), true);
+                    Activator.CreateInstance(frame_type));
             }
             for (int y = 0; y < 128; y++)
                 for (int x = 0; x < 128; x++)
@@ -815,7 +861,7 @@ internal static partial class SessionTests
             {
                 object live_frame = Activator.CreateInstance(frame_type);
                 Call(capture, "EncodeChangedTilesLocked", live_output, pixels, 256, 256, config,
-                    live_frame, true);
+                    live_frame);
                 var live_tiles = (System.Collections.IList)frame_type.GetProperty("Tiles", QUALITY_PRIVATE)
                     .GetValue(live_frame, null);
                 Check(live_tiles.Count == 1, "live changed tile");
@@ -930,10 +976,14 @@ internal static partial class SessionTests
                 var pending_type = typeof(ServerRunner).GetNestedType("PendingFrame", BindingFlags.NonPublic);
                 object pending = Activator.CreateInstance(pending_type, QUALITY_PRIVATE, null,
                     new object[] { session, 256, 256, tiles, buffer, generation, true, true, false }, null);
-                bool enqueued = (bool)Call(runner, "EnqueueFrame", pending, false);
-                Check(enqueued, "enqueue synthetic tile frame");
-
-                var screen_info = ProtocolFrame.ReadFrom(stream);
+                // 模拟采集线程正在等下一帧，已编码的点击反馈必须仍能发到对端。
+                ProtocolFrame screen_info;
+                lock (Field(capture, "_captureLock").GetValue(capture))
+                {
+                    Check((bool)Call(runner, "EnqueueFrame", pending, false), "enqueue synthetic tile frame");
+                    screen_info = ProtocolFrame.ReadFrom(stream);
+                }
+                Console.WriteLine("PASS frame sent while capture lock held");
                 Check(screen_info.Type == FrameType.ScreenInfo &&
                     BitConverter.ToUInt16(screen_info.Payload, 0) == 256 &&
                     BitConverter.ToUInt16(screen_info.Payload, 2) == 256, "server ScreenInfo");

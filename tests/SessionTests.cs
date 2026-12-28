@@ -426,6 +426,7 @@ internal static partial class SessionTests
                 return 0;
             listener.Start();
             int port = ((IPEndPoint)listener.LocalEndpoint).Port;
+            TestClickRedraw();
             TestImageEncoder();
             TestTileEncoderModes();
             TestDisplayLayout();

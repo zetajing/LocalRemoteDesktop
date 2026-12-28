@@ -348,6 +348,24 @@ internal static partial class SessionTests
                 var wheel = ProtocolFrame.ReadFrom(stream);
                 Check(wheel.Type == FrameType.MouseWheel && BitConverter.ToInt32(wheel.Payload, 0) == -120,
                     "duplicate release or bad wheel");
+                // 只测客户端入队到回环对端读完命令，不包含系统注入和画面回传。
+                var elapsed = new double[100];
+                var watch = new Stopwatch();
+                for (int i = 0; i < elapsed.Length; i++)
+                {
+                    watch.Restart();
+                    Call(window, "QueuePointerMove", 0.25f, 0.5f);
+                    Call(window, "PressRemoteButton", MouseButton.Left);
+                    Call(window, "QueuePointerMove", 0.25f, 0.5f);
+                    Call(window, "ReleaseRemoteButtons", true, false);
+                    Check(ProtocolFrame.ReadFrom(stream).Type == FrameType.MouseMove &&
+                        ProtocolFrame.ReadFrom(stream).Type == FrameType.MouseLeftDown &&
+                        ProtocolFrame.ReadFrom(stream).Type == FrameType.MouseMove &&
+                        ProtocolFrame.ReadFrom(stream).Type == FrameType.MouseLeftUp, "click frame order");
+                    elapsed[i] = watch.Elapsed.TotalMilliseconds;
+                }
+                Array.Sort(elapsed);
+                Console.WriteLine("PASS 100 loopback clicks median={0:F2}ms P95={1:F2}ms", elapsed[49], elapsed[94]);
                 Console.WriteLine("PASS pointer prediction, correction, double click frames, lost capture and wheel");
             }
         }
